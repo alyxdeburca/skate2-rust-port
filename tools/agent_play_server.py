@@ -133,6 +133,25 @@ class GameSession:
             return ""
         return "\n".join(LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
 
+    def _encode_frame_png(self, frame_path: Path) -> str:
+        if not frame_path.is_file():
+            return ""
+        raw = frame_path.read_bytes()
+        # `render_capture` writes BMP bytes even for .png paths; convert to real PNG for smaller
+        # HTTP payloads and universal agent vision compatibility.
+        if raw[:2] == b"BM" and shutil.which("ffmpeg"):
+            out_png = frame_path.with_suffix(".real.png")
+            proc = subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", str(frame_path), "-vf", "scale=960:-1", str(out_png)],
+                capture_output=True,
+                check=False,
+            )
+            if proc.returncode == 0 and out_png.is_file():
+                encoded = base64.b64encode(out_png.read_bytes()).decode("ascii")
+                out_png.unlink(missing_ok=True)
+                return encoded
+        return base64.b64encode(raw).decode("ascii")
+
     def _wait_for_seq(self, target_seq: int, timeout_s: float) -> dict[str, Any]:
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
@@ -140,7 +159,7 @@ class GameSession:
             if state and int(state.get("seq", 0)) >= target_seq:
                 self.last_seq = int(state["seq"])
                 frame_path = CTL_DIR / state["frame"]
-                frame_b64 = base64.b64encode(frame_path.read_bytes()).decode("ascii") if frame_path.is_file() else ""
+                frame_b64 = self._encode_frame_png(frame_path)
                 # Keep disk tidy: delete old frames beyond last 3.
                 for old in sorted(CTL_DIR.glob("frame_*.png"))[:-3]:
                     old.unlink(missing_ok=True)
@@ -160,7 +179,7 @@ class GameSession:
             if not state:
                 return {"ok": False, "error": "no state yet", "alive": self.proc is not None and self.proc.poll() is None, "log_tail": self._tail_log(30)}
             frame_path = CTL_DIR / state["frame"]
-            frame_b64 = base64.b64encode(frame_path.read_bytes()).decode("ascii") if frame_path.is_file() else ""
+            frame_b64 = self._encode_frame_png(frame_path)
             return {"ok": True, "state": state, "frame_b64": frame_b64, "log_tail": self._tail_log(12)}
 
     def step(self, cmd_text: str, timeout_s: float = 180.0) -> dict[str, Any]:
