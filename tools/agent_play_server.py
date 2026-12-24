@@ -34,7 +34,15 @@ class GameSession:
         self.proc: subprocess.Popen[str] | None = None
         self.log_fh: Any = None
         self.last_seq = 0
-        self.start(fresh_save=True, start_gameplay=False)
+        self.boot_thread: threading.Thread | None = None
+        self.boot_result: dict[str, Any] | None = None
+
+    def start_async(self, *, fresh_save: bool = True, start_gameplay: bool = False) -> None:
+        def _boot() -> None:
+            with self.lock:
+                self.boot_result = self.start(fresh_save=fresh_save, start_gameplay=start_gameplay)
+        self.boot_thread = threading.Thread(target=_boot, daemon=True)
+        self.boot_thread.start()
 
     def stop(self) -> None:
         if self.proc is not None:
@@ -182,8 +190,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         assert SESSION is not None
-        if self.path in ("/health", "/state"):
-            self._send_json(SESSION.get_current())
+        if self.path == "/health":
+            self._send_json({"ok": True, "alive": SESSION.proc is not None and SESSION.proc.poll() is None, "seq": SESSION.last_seq})
+        elif self.path == "/state":
+            res = SESSION.get_current()
+            self._send_json(res, code=200 if res.get("ok") else 503)
         else:
             self._send_json({"ok": False, "error": f"unknown path {self.path}"}, code=404)
 
@@ -209,6 +220,7 @@ class Handler(BaseHTTPRequestHandler):
 def main() -> None:
     global SESSION  # noqa: PLW0603
     SESSION = GameSession()
+    SESSION.start_async(fresh_save=True, start_gameplay=False)
     port = int(os.environ.get("PORT", "8080"))
     server = ThreadingHTTPServer(("0.0.0.0", port), Handler)
 
