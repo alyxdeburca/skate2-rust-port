@@ -1447,8 +1447,39 @@ impl LiveSkatingClient {
             eprintln!(
                 "controlled frame ready; fixed host simulation step 1/60, source-selected original-data input/Actor/physics/camera/palette; camera view and map shading remain diagnostic"
             );
-        } else {
+        } else if !self.test_harness.is_interactive() {
             self.advance_clock(now);
+        }
+        if self.test_harness.is_interactive() {
+            self.test_harness.poll_interactive_command()?;
+            if self.test_harness.quit_requested() {
+                return Ok(());
+            }
+            if self.test_harness.interactive_waiting() {
+                std::thread::sleep(Duration::from_millis(15));
+                self.previous = Instant::now();
+                scene.unchanged = true;
+                return Ok(());
+            }
+            let mut ticks_this_redraw = 0;
+            let mut step_done = false;
+            while self.test_harness.interactive_ticks_remaining() > 0 && ticks_this_redraw < 60 {
+                ticks_this_redraw += 1;
+                let was_paused = self.stage_tick(&view.navigation())?;
+                let record = self.run_tick(was_paused);
+                let _ = self.complete_tick(view, renderer, scene, now, record, None)?;
+                if self.test_harness.finish_interactive_tick() {
+                    step_done = true;
+                    break;
+                }
+            }
+            self.finish_redraw(view, renderer, scene, now, 0)?;
+            if step_done {
+                let snapshot = self.build_agent_state_snapshot();
+                self.test_harness.queue_interactive_capture(snapshot);
+                scene.unchanged = false;
+            }
+            return Ok(());
         }
         // Bound event-loop work, but retain every unconsumed wall-clock slot.
         // Each try_tick below polls through the same native queued input path;
@@ -1495,6 +1526,7 @@ impl LiveSkatingClient {
         let simulating = self.session.online_simulates_under_frontend();
         self.ready
             && self.gameplay
+            && !self.test_harness.is_interactive()
             && !self.completion_reached()
             && (simulating || !self.session.pause_menu_snapshot().visible)
             && !self.session.replay_editor_open()
@@ -3678,6 +3710,17 @@ impl LiveSkatingClient {
                 crate::test_harness::ScheduledAction::RequestMainMenu => {
                     let _ = self.session.diagnostic_request_main_menu();
                 }
+                crate::test_harness::ScheduledAction::TextInput(text) => {
+                    use skate2_core::ui::extras::TextInput;
+                    self.session.extras_text_input(TextInput::Insert(text));
+                    self.session.extras_text_input(TextInput::Accept);
+                }
+                crate::test_harness::ScheduledAction::ActivateChallenge(title) => {
+                    let _ = self.session.diagnostic_activate_challenge(&title);
+                }
+                crate::test_harness::ScheduledAction::ForceObjectives => {
+                    let _ = self.session.diagnostic_force_objectives();
+                }
                 crate::test_harness::ScheduledAction::Travel { position, yaw } => {
                     self.session.diagnostic_travel(position, yaw);
                 }
@@ -4181,6 +4224,44 @@ impl LiveSkatingClient {
             }
         }
         Ok(false)
+    }
+
+    fn build_agent_state_snapshot(&self) -> crate::test_harness::AgentStateSnapshot {
+        let menu = self.session.main_menu_frame().ok().flatten();
+        let pause = self.session.pause_menu_snapshot();
+        let edit_skater_open = self.session.edit_skater_view().is_ok_and(|view| view.is_some());
+        let (career_challenge, career_challenge_state) = match self.session.career_main_challenge() {
+            Some((name, state)) => (Some(name), state),
+            None => (None, self.session.career_main_challenge_state()),
+        };
+        let (position, z_speed, deck_speed) = match self.session.diagnostic_board_kinematics() {
+            Some((pos, z, deck)) => (pos, Some(z), Some(deck)),
+            None => (self.frame_timings.position, None, None),
+        };
+        crate::test_harness::AgentStateSnapshot {
+            sim_tick: self.completed_frames,
+            observed_ticks: self.test_harness.active_tick(self.completed_frames),
+            gameplay: self.gameplay,
+            main_menu_visible: menu.is_some(),
+            name_prompt_open: menu.as_ref().is_some_and(|m| m.name_prompt.is_some()),
+            nickname_prompt_open: menu.as_ref().is_some_and(|m| m.nickname_prompt.is_some()),
+            pause_visible: pause.visible && !pause.screen_hidden,
+            edit_skater_open,
+            replay_editor_open: self.session.replay_editor_open(),
+            career_dialog_open: self.session.career_dialog_open(),
+            career_overlay_open: self.session.career_overlay_open(),
+            career_press_a_open: self.session.career_press_a_open(),
+            career_end_options_ready: self.session.career_end_options_ready(),
+            career_poster_ready: self.session.career_poster_ready(),
+            career_challenge,
+            career_challenge_state,
+            position,
+            z_speed,
+            deck_speed,
+            state_ids: self.session.diagnostic_state_ids(),
+            manual_flags: self.session.diagnostic_manual_flags(),
+            offboard_flags: self.session.diagnostic_offboard_flags(),
+        }
     }
 
     /// The pausing career screens' hand-offs: the unlock overlay's
@@ -4997,6 +5078,25 @@ impl RenderWindowClient for LiveSkatingWindow {
 
     fn exit_requested(&self) -> bool {
         self.exit
+            || self
+                .shared
+                .slot
+                .lock()
+                .is_ok_and(|slot| slot.client.test_harness.quit_requested())
+    }
+
+    fn take_agent_capture_path(&mut self) -> Option<std::path::PathBuf> {
+        self.shared
+            .slot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.client.test_harness.take_agent_capture_path())
+    }
+
+    fn on_agent_capture_written(&mut self) {
+        if let Ok(mut slot) = self.shared.slot.lock() {
+            slot.client.test_harness.on_agent_capture_written();
+        }
     }
 
     fn completion_bound_active(&self) -> bool {

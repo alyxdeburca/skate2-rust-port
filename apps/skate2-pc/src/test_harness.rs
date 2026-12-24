@@ -40,11 +40,14 @@ pub(crate) struct PadSpan {
 }
 
 /// Non-pad host or diagnostic actions triggered on an exact tick.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ScheduledAction {
     Capture,
     ToggleFullscreen,
     RequestMainMenu,
+    TextInput(String),
+    ActivateChallenge(String),
+    ForceObjectives,
     Travel {
         position: [f32; 3],
         yaw: f32,
@@ -107,9 +110,141 @@ pub(crate) struct TickObservation {
     pub(crate) state_ids: Option<(u16, u16, i32)>,
 }
 
+/// Rich snapshot published to `<dir>/state.json` after each interactive agent step.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AgentStateSnapshot {
+    pub(crate) sim_tick: u64,
+    pub(crate) observed_ticks: u64,
+    pub(crate) gameplay: bool,
+    pub(crate) main_menu_visible: bool,
+    pub(crate) name_prompt_open: bool,
+    pub(crate) nickname_prompt_open: bool,
+    pub(crate) pause_visible: bool,
+    pub(crate) edit_skater_open: bool,
+    pub(crate) replay_editor_open: bool,
+    pub(crate) career_dialog_open: bool,
+    pub(crate) career_overlay_open: bool,
+    pub(crate) career_press_a_open: bool,
+    pub(crate) career_end_options_ready: bool,
+    pub(crate) career_poster_ready: bool,
+    pub(crate) career_challenge: Option<String>,
+    pub(crate) career_challenge_state: Option<String>,
+    pub(crate) position: [f32; 3],
+    pub(crate) z_speed: Option<f32>,
+    pub(crate) deck_speed: Option<f32>,
+    pub(crate) state_ids: Option<(u16, u16, i32)>,
+    pub(crate) manual_flags: Option<(bool, bool)>,
+    pub(crate) offboard_flags: Option<(bool, bool, bool)>,
+}
+
+struct InteractiveControl {
+    dir: PathBuf,
+    start_gameplay: bool,
+    seq: u64,
+    cmd_elapsed_ticks: u64,
+    remaining_ticks: u64,
+    pad_spans: Vec<PadSpan>,
+    actions: Vec<(u64, ScheduledAction)>,
+    last_dispatched_tick: Option<u64>,
+    pending_capture: Option<PathBuf>,
+    pending_state: Option<AgentStateSnapshot>,
+    quit_requested: bool,
+}
+
+impl InteractiveControl {
+    fn new(dir: PathBuf, start_gameplay: bool) -> Result<Self, String> {
+        fs::create_dir_all(&dir)
+            .map_err(|error| format!("create agent control dir {}: {error}", dir.display()))?;
+        let _ = fs::remove_file(dir.join("cmd.txt"));
+        Ok(Self {
+            dir,
+            start_gameplay,
+            seq: 0,
+            cmd_elapsed_ticks: 0,
+            remaining_ticks: if start_gameplay { 15 } else { 90 },
+            pad_spans: Vec::new(),
+            actions: Vec::new(),
+            last_dispatched_tick: None,
+            pending_capture: None,
+            pending_state: None,
+            quit_requested: false,
+        })
+    }
+
+    fn poll_command(&mut self) -> Result<bool, String> {
+        if self.remaining_ticks > 0 || self.pending_capture.is_some() || self.quit_requested {
+            return Ok(false);
+        }
+        let cmd_path = self.dir.join("cmd.txt");
+        if !cmd_path.is_file() {
+            return Ok(false);
+        }
+        let text = fs::read_to_string(&cmd_path)
+            .map_err(|error| format!("read agent cmd {}: {error}", cmd_path.display()))?;
+        let _ = fs::remove_file(&cmd_path);
+        let parsed = parse_interactive_command(&text)?;
+        if parsed.quit {
+            self.quit_requested = true;
+            return Ok(true);
+        }
+        self.cmd_elapsed_ticks = 0;
+        self.remaining_ticks = parsed.ticks.clamp(1, 3600);
+        self.pad_spans = parsed.pad_spans;
+        self.actions = parsed.actions;
+        self.last_dispatched_tick = None;
+        Ok(true)
+    }
+
+    fn sample_current(&self) -> XboxPadSample {
+        sample_from_spans(&self.pad_spans, self.cmd_elapsed_ticks)
+    }
+
+    fn take_actions_current(&mut self) -> Vec<ScheduledAction> {
+        if self.last_dispatched_tick == Some(self.cmd_elapsed_ticks) {
+            return Vec::new();
+        }
+        self.last_dispatched_tick = Some(self.cmd_elapsed_ticks);
+        self.actions
+            .iter()
+            .filter(|(at, _)| *at == self.cmd_elapsed_ticks)
+            .map(|(_, action)| action.clone())
+            .collect()
+    }
+
+    fn advance_tick(&mut self) -> bool {
+        self.cmd_elapsed_ticks += 1;
+        self.remaining_ticks = self.remaining_ticks.saturating_sub(1);
+        self.remaining_ticks == 0
+    }
+
+    fn queue_step_capture(&mut self, snapshot: AgentStateSnapshot) {
+        self.seq += 1;
+        let frame_path = self.dir.join(format!("frame_{:06}.png", self.seq));
+        self.pending_capture = Some(frame_path);
+        self.pending_state = Some(snapshot);
+    }
+
+    fn write_published_state(&mut self) -> Result<(), String> {
+        let Some(snapshot) = self.pending_state.take() else {
+            return Ok(());
+        };
+        let frame_name = format!("frame_{:06}.png", self.seq);
+        let state_json = format_agent_state_json(self.seq, &frame_name, &snapshot);
+        let tmp_path = self.dir.join("state.json.tmp");
+        let final_path = self.dir.join("state.json");
+        fs::write(&tmp_path, state_json)
+            .map_err(|error| format!("write {}: {error}", tmp_path.display()))?;
+        fs::rename(&tmp_path, &final_path)
+            .map_err(|error| format!("rename {}: {error}", final_path.display()))?;
+        Ok(())
+    }
+}
+
 /// Active harness state owned by `LiveSkatingClient`.
 pub(crate) struct TestHarness {
     scenario: Option<TestScenario>,
+    interactive: Option<InteractiveControl>,
     invariants: InvariantConfig,
     events: Option<BufWriter<File>>,
     observed_ticks: u64,
@@ -130,6 +265,16 @@ impl TestHarness {
             .or_else(|| std::env::var_os("SKATE2_TEST_SCRIPT").map(PathBuf::from));
         let scenario = match script_path {
             Some(path) => Some(load_scenario(&path)?),
+            None => None,
+        };
+        let agent_dir = find_arg_value(args, "--agent-control")?
+            .or_else(|| std::env::var_os("SKATE2_AGENT_CONTROL").map(PathBuf::from));
+        let interactive = match agent_dir {
+            Some(dir) => {
+                let start_gameplay = args.iter().any(|arg| arg == "--agent-start-gameplay")
+                    || env_flag_enabled("SKATE2_AGENT_START_GAMEPLAY");
+                Some(InteractiveControl::new(dir, start_gameplay)?)
+            }
             None => None,
         };
         let mut invariants = scenario.as_ref().map_or_else(InvariantConfig::default, |s| s.invariants);
@@ -153,6 +298,7 @@ impl TestHarness {
         };
         Ok(Self {
             scenario,
+            interactive,
             invariants,
             events,
             observed_ticks: 0,
@@ -166,13 +312,81 @@ impl TestHarness {
         })
     }
 
-    /// True when a `--test-script` scenario drives pad input.
+    /// True when a `--test-script` scenario or `--agent-control` drives pad input.
     pub(crate) fn drives_pad(&self) -> bool {
-        self.scenario.is_some()
+        self.scenario.is_some() || self.interactive.is_some()
     }
 
-    /// True when the scenario requested starting at the Main Menu frontend.
+    /// True when interactive `--agent-control` mode is active.
+    pub(crate) fn is_interactive(&self) -> bool {
+        self.interactive.is_some()
+    }
+
+    /// True when an interactive agent requested process exit (`quit`).
+    pub(crate) fn quit_requested(&self) -> bool {
+        self.interactive
+            .as_ref()
+            .is_some_and(|control| control.quit_requested)
+    }
+
+    /// Polls `<dir>/cmd.txt` for a new interactive agent step when idle.
+    pub(crate) fn poll_interactive_command(&mut self) -> Result<(), String> {
+        if let Some(control) = self.interactive.as_mut() {
+            let _ = control.poll_command()?;
+        }
+        Ok(())
+    }
+
+    /// Remaining budgeted ticks for the current interactive agent command.
+    pub(crate) fn interactive_ticks_remaining(&self) -> u64 {
+        self.interactive
+            .as_ref()
+            .map_or(0, |control| control.remaining_ticks)
+    }
+
+    /// True while an interactive agent is waiting for the next command or capture flush.
+    pub(crate) fn interactive_waiting(&self) -> bool {
+        self.interactive
+            .as_ref()
+            .is_some_and(|control| control.remaining_ticks == 0 || control.pending_capture.is_some())
+    }
+
+    /// Advances interactive tick budget by one tick; returns true when the step finished and
+    /// needs a state + screenshot publication.
+    pub(crate) fn finish_interactive_tick(&mut self) -> bool {
+        self.interactive
+            .as_mut()
+            .is_some_and(InteractiveControl::advance_tick)
+    }
+
+    /// Queues a frame capture and state snapshot at the end of an interactive step.
+    pub(crate) fn queue_interactive_capture(&mut self, snapshot: AgentStateSnapshot) {
+        if let Some(control) = self.interactive.as_mut() {
+            control.queue_step_capture(snapshot);
+        }
+    }
+
+    /// Takes the pending interactive capture path for `render_window.rs`.
+    pub(crate) fn take_agent_capture_path(&mut self) -> Option<PathBuf> {
+        self.interactive
+            .as_mut()
+            .and_then(|control| control.pending_capture.take())
+    }
+
+    /// Publishes `<dir>/state.json` after `render_window.rs` wrote the captured PNG.
+    pub(crate) fn on_agent_capture_written(&mut self) {
+        if let Some(control) = self.interactive.as_mut()
+            && let Err(error) = control.write_published_state()
+        {
+            eprintln!("agent control state write failed: {error}");
+        }
+    }
+
+    /// True when the scenario or interactive session requested starting at the Main Menu.
     pub(crate) fn starts_in_main_menu(&self) -> bool {
+        if let Some(control) = &self.interactive {
+            return !control.start_gameplay;
+        }
         self.scenario
             .as_ref()
             .is_some_and(|scenario| scenario.start == StartMode::MainMenu)
@@ -203,38 +417,20 @@ impl TestHarness {
         self.active_tick(sim_tick) >= limit
     }
 
-    /// Synthesizes the controller 0 sample for `tick` when a scenario is active.
+    /// Synthesizes the controller 0 sample for `tick` when a scenario or interactive agent is active.
     pub(crate) fn sample_for_tick(&self, tick: u64) -> Option<XboxPadSample> {
-        let scenario = self.scenario.as_ref()?;
-        let mut sample = neutral_pad_sample();
-        for span in &scenario.pad_spans {
-            if (span.start..span.end).contains(&tick) {
-                sample.buttons |= span.buttons;
-                if span.left_trigger != 0 {
-                    sample.left_trigger = span.left_trigger;
-                }
-                if span.right_trigger != 0 {
-                    sample.right_trigger = span.right_trigger;
-                }
-                if span.left_x != 0 {
-                    sample.left_x = span.left_x;
-                }
-                if span.left_y != 0 {
-                    sample.left_y = span.left_y;
-                }
-                if span.right_x != 0 {
-                    sample.right_x = span.right_x;
-                }
-                if span.right_y != 0 {
-                    sample.right_y = span.right_y;
-                }
-            }
+        if let Some(control) = &self.interactive {
+            return Some(control.sample_current());
         }
-        Some(sample)
+        let scenario = self.scenario.as_ref()?;
+        Some(sample_from_spans(&scenario.pad_spans, tick))
     }
 
     /// Returns scheduled non-pad actions due at `tick`, firing at most once per tick.
     pub(crate) fn take_actions_for_tick(&mut self, tick: u64) -> Vec<ScheduledAction> {
+        if let Some(control) = self.interactive.as_mut() {
+            return control.take_actions_current();
+        }
         if self.last_dispatched_action_tick == Some(tick) {
             return Vec::new();
         }
@@ -245,7 +441,8 @@ impl TestHarness {
         scenario
             .actions
             .iter()
-            .filter_map(|(at, action)| (*at == tick).then_some(*action))
+            .filter(|(at, _)| *at == tick)
+            .map(|(_, action)| action.clone())
             .collect()
     }
 
@@ -431,6 +628,158 @@ impl TestHarness {
         .and_then(|()| writer.flush())
         .map_err(|error| format!("write test violation: {error}"))
     }
+}
+
+fn sample_from_spans(spans: &[PadSpan], tick: u64) -> XboxPadSample {
+    let mut sample = neutral_pad_sample();
+    for span in spans {
+        if (span.start..span.end).contains(&tick) {
+            sample.buttons |= span.buttons;
+            if span.left_trigger != 0 {
+                sample.left_trigger = span.left_trigger;
+            }
+            if span.right_trigger != 0 {
+                sample.right_trigger = span.right_trigger;
+            }
+            if span.left_x != 0 {
+                sample.left_x = span.left_x;
+            }
+            if span.left_y != 0 {
+                sample.left_y = span.left_y;
+            }
+            if span.right_x != 0 {
+                sample.right_x = span.right_x;
+            }
+            if span.right_y != 0 {
+                sample.right_y = span.right_y;
+            }
+        }
+    }
+    sample
+}
+
+struct InteractiveCommand {
+    ticks: u64,
+    pad_spans: Vec<PadSpan>,
+    actions: Vec<(u64, ScheduledAction)>,
+    quit: bool,
+}
+
+fn parse_interactive_command(text: &str) -> Result<InteractiveCommand, String> {
+    let mut out = InteractiveCommand {
+        ticks: 30,
+        pad_spans: Vec::new(),
+        actions: Vec::new(),
+        quit: false,
+    };
+    for (index, raw_line) in text.lines().enumerate() {
+        let line_no = index + 1;
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("text ") {
+            out.actions
+                .push((0, ScheduledAction::TextInput(rest.trim().to_owned())));
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("activate_challenge ") {
+            out.actions
+                .push((0, ScheduledAction::ActivateChallenge(rest.trim().to_owned())));
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        match tokens.as_slice() {
+            ["quit"] => out.quit = true,
+            ["ticks", value] => out.ticks = parse_u64(value, "ticks")?,
+            ["fullscreen"] => out.actions.push((0, ScheduledAction::ToggleFullscreen)),
+            ["main_menu"] => out.actions.push((0, ScheduledAction::RequestMainMenu)),
+            ["force_objectives"] => out.actions.push((0, ScheduledAction::ForceObjectives)),
+            ["pad", range, rest @ ..] => out.pad_spans.push(parse_pad_span(range, rest)?),
+            ["travel", x, y, z, yaw] => out.actions.push((
+                0,
+                ScheduledAction::Travel {
+                    position: [parse_f32(x, "x")?, parse_f32(y, "y")?, parse_f32(z, "z")?],
+                    yaw: parse_f32(yaw, "yaw")?,
+                },
+            )),
+            ["teleport", x, y, z, on_board, yaw] => {
+                let on_board = matches!(*on_board, "1" | "true");
+                out.actions.push((
+                    0,
+                    ScheduledAction::Teleport {
+                        position: [parse_f32(x, "x")?, parse_f32(y, "y")?, parse_f32(z, "z")?],
+                        on_board,
+                        yaw: parse_f32(yaw, "yaw")?,
+                    },
+                ));
+            }
+            _ => return Err(format!("cmd line {line_no}: unknown command '{line}'")),
+        }
+    }
+    Ok(out)
+}
+
+fn format_agent_state_json(seq: u64, frame: &str, s: &AgentStateSnapshot) -> String {
+    let opt_str = |v: &Option<String>| {
+        v.as_deref()
+            .map_or_else(|| "null".to_owned(), |t| format!("\"{}\"", escape_json(t)))
+    };
+    let opt_f32 = |v: Option<f32>| v.map_or_else(|| "null".to_owned(), json_f32);
+    let (action, motion, physical) = match s.state_ids {
+        Some((a, m, p)) => (a.to_string(), m.to_string(), p.to_string()),
+        None => ("null".to_owned(), "null".to_owned(), "null".to_owned()),
+    };
+    let (is_manual, is_kickturning) = match s.manual_flags {
+        Some((m, k)) => (m.to_string(), k.to_string()),
+        None => ("null".to_owned(), "null".to_owned()),
+    };
+    let (off_jump, off_traj, off_hold) = match s.offboard_flags {
+        Some((j, t, h)) => (j.to_string(), t.to_string(), h.to_string()),
+        None => ("null".to_owned(), "null".to_owned(), "null".to_owned()),
+    };
+    format!(
+        concat!(
+            "{{\"seq\":{},\"frame\":\"{}\",\"sim_tick\":{},\"observed_ticks\":{},\"gameplay\":{},",
+            "\"ui\":{{\"main_menu\":{},\"name_prompt\":{},\"nickname_prompt\":{},\"pause\":{},\"edit_skater\":{},\"replay_editor\":{},",
+            "\"career_dialog\":{},\"career_overlay\":{},\"career_press_a\":{},\"career_end_options\":{},\"career_poster\":{}}},",
+            "\"career\":{{\"challenge\":{},\"state\":{}}},",
+            "\"skater\":{{\"pos\":[{},{},{}],\"z_speed\":{},\"deck_speed\":{},",
+            "\"action\":{},\"motion\":{},\"physical\":{},",
+            "\"is_manual\":{},\"is_kickturning\":{},\"offboard_jumping\":{},\"offboard_traj_ready\":{},\"offboard_holding_board\":{}}}}}\n"
+        ),
+        seq,
+        escape_json(frame),
+        s.sim_tick,
+        s.observed_ticks,
+        s.gameplay,
+        s.main_menu_visible,
+        s.name_prompt_open,
+        s.nickname_prompt_open,
+        s.pause_visible,
+        s.edit_skater_open,
+        s.replay_editor_open,
+        s.career_dialog_open,
+        s.career_overlay_open,
+        s.career_press_a_open,
+        s.career_end_options_ready,
+        s.career_poster_ready,
+        opt_str(&s.career_challenge),
+        opt_str(&s.career_challenge_state),
+        json_f32(s.position[0]),
+        json_f32(s.position[1]),
+        json_f32(s.position[2]),
+        opt_f32(s.z_speed),
+        opt_f32(s.deck_speed),
+        action,
+        motion,
+        physical,
+        is_manual,
+        is_kickturning,
+        off_jump,
+        off_traj,
+        off_hold,
+    )
 }
 
 fn neutral_pad_sample() -> XboxPadSample {
@@ -718,6 +1067,7 @@ mod tests {
 
         let harness = TestHarness {
             scenario: Some(scenario),
+            interactive: None,
             invariants: InvariantConfig::default(),
             events: None,
             observed_ticks: 0,
@@ -743,6 +1093,7 @@ mod tests {
     fn invariant_watchdog_rejects_nan_and_out_of_world() {
         let mut harness = TestHarness {
             scenario: None,
+            interactive: None,
             invariants: InvariantConfig {
                 enabled: true,
                 finite_position: true,
@@ -817,6 +1168,7 @@ mod tests {
         let scenario = parse_scenario(script).expect("parses");
         let mut harness = TestHarness {
             scenario: Some(scenario.clone()),
+            interactive: None,
             invariants: InvariantConfig::default(),
             events: None,
             observed_ticks: 0,
@@ -858,6 +1210,7 @@ mod tests {
 
         let mut failing = TestHarness {
             scenario: Some(scenario),
+            interactive: None,
             invariants: InvariantConfig::default(),
             events: None,
             observed_ticks: 0,
@@ -889,5 +1242,32 @@ mod tests {
         assert!(parse_scenario("max_ticks 0").is_err());
         assert!(parse_scenario("pad 20..10 buttons=0x1000").is_err());
         assert!(parse_scenario("unknown_directive 123").is_err());
+    }
+
+    #[test]
+    fn parses_interactive_command_and_formats_state_json() {
+        let cmd = parse_interactive_command(
+            "ticks 45\npad 0..10 buttons=0x1000 ry=-32000\ntext DeepSeek\nfullscreen\n",
+        )
+        .expect("interactive cmd parses");
+        assert_eq!(cmd.ticks, 45);
+        assert_eq!(cmd.pad_spans.len(), 1);
+        assert_eq!(cmd.actions.len(), 2);
+        let json = format_agent_state_json(
+            3,
+            "frame_000003.png",
+            &AgentStateSnapshot {
+                sim_tick: 120,
+                observed_ticks: 180,
+                gameplay: true,
+                career_challenge: Some("m_1a_01_goto_slappys".to_owned()),
+                position: [1.0, 2.0, 3.0],
+                state_ids: Some((48, 2, 100)),
+                ..Default::default()
+            },
+        );
+        assert!(json.contains(r#""seq":3"#));
+        assert!(json.contains(r#""frame":"frame_000003.png""#));
+        assert!(json.contains(r#""challenge":"m_1a_01_goto_slappys""#));
     }
 }

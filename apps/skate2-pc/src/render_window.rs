@@ -130,6 +130,10 @@ pub trait RenderWindowClient {
     fn replay_export_audio(&mut self)->RenderResult<Vec<f32>> {Err("this client has no replay audio".into())}
     fn end_replay_export(&mut self)->RenderResult<()> {Ok(())}
     fn replay_media_cancelled(&mut self) {}
+    /// Interactive agent mode: returns the PNG path to capture for the just-completed step.
+    fn take_agent_capture_path(&mut self) -> Option<std::path::PathBuf> { None }
+    /// Interactive agent mode: called immediately after the agent capture PNG has been written.
+    fn on_agent_capture_written(&mut self) {}
 }
 
 #[derive(Default)]
@@ -487,6 +491,16 @@ pub fn run_with_options(
                             window.request_redraw();
                             return Ok(());
                         }
+                        if !capture_now
+                            && let Some(agent_path) = client.take_agent_capture_path()
+                        {
+                            renderer.render_capture(&scene, &agent_path)?;
+                            client.on_agent_capture_written();
+                            client.frame_presented(&scene);
+                            presented += 1;
+                            window.request_redraw();
+                            return Ok(());
+                        }
                         // A frame with nothing new is not presented.
                         if scene.unchanged && !capture_now {
                             renderer.submit_uploads();
@@ -608,6 +622,16 @@ pub fn run_with_options(
                     }
                     target.exit();
                     return;
+                }
+                if let Some(agent_path) = client.take_agent_capture_path() {
+                    if let Err(error) = renderer.render_capture(&scene, &agent_path) {
+                        if let Ok(mut failure) = event_failure.lock() {
+                            *failure = Some(error.to_string());
+                        }
+                        target.exit();
+                        return;
+                    }
+                    client.on_agent_capture_written();
                 }
                 renderer.submit_uploads();
                 client.frame_presented(&scene);
