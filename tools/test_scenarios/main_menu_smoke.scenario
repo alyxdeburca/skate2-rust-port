@@ -1,0 +1,11 @@
+# Native Main Menu boot and basic navigation smoke test.
+start main-menu
+max_ticks 300
+invariants finite_position=true max_stall_ms=5000
+
+# D-pad down (0x0002), then D-pad up (0x0001) to exercise menu movement.
+pad 140..146 buttons=0x0002
+pad 180..186 buttons=0x0001
+capture 220
+
+assert_min_ticks 300

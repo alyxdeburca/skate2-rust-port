@@ -1,0 +1,13 @@
+# Deterministic push + ollie scenario with runtime invariant checks.
+start gameplay
+max_ticks 240
+invariants finite_position=true min_y=-500.0 max_stall_ms=5000
+
+# Hold A (0x1000) to push, then crouch right stick down and flick up for an Ollie.
+pad 20..45 buttons=0x1000
+pad 90..108 ry=-32000
+pad 108..112 ry=32000
+capture 125
+
+assert_min_ticks 240
+assert_position_moved 0.5

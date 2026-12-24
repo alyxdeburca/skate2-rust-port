@@ -1,0 +1,12 @@
+# World streaming & teleport sanity sweep.
+start gameplay
+max_ticks 300
+invariants finite_position=true min_y=-500.0 max_stall_ms=5000
+
+pad 15..50 buttons=0x1000
+capture 60
+travel 120 0.0 5.0 0.0 0.0
+pad 140..200 buttons=0x1000
+capture 240
+
+assert_min_ticks 300

@@ -1,0 +1,13 @@
+# Wayland/X11 fullscreen toggle regression scenario (PR #39).
+start gameplay
+max_ticks 240
+invariants finite_position=true min_y=-500.0 max_stall_ms=5000
+
+# Toggle fullscreen on and back off mid-session while skating, verifying no redraw stall.
+pad 10..220 buttons=0x1000
+fullscreen 60
+capture 90
+fullscreen 140
+capture 180
+
+assert_min_ticks 240

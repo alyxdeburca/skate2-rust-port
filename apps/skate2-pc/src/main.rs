@@ -230,6 +230,7 @@ mod skate1_link;
 mod song_picker;
 mod clipboard;
 mod input_fuzz;
+mod test_harness;
 mod live_skating_client;
 mod live_skating_view;
 mod movie_playback;

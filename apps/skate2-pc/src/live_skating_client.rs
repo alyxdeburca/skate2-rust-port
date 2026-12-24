@@ -368,9 +368,11 @@ pub(crate) fn run(root: &std::path::Path) -> RenderResult<()> {
     // These sequences start neutral. The older demo seed presses D-pad Up
     // and can start a gesture before the scripted Y dismount is sampled.
     let input_fuzz = crate::input_fuzz::InputFuzz::from_env();
+    let test_harness = crate::test_harness::TestHarness::from_args_and_env(&args)?;
+    let test_harness_main_menu = test_harness.starts_in_main_menu();
     let demo_sample = if controls_demo.is_some() {
         Some(demo_y_sample(false))
-    } else if input_fuzz.is_some() {
+    } else if input_fuzz.is_some() || test_harness.drives_pad() {
         Some(neutral_demo_sample())
     } else if ollie_demo || push_demo || ground_grab.is_some() || manual_demo {
         Some(neutral_demo_sample())
@@ -432,7 +434,8 @@ pub(crate) fn run(root: &std::path::Path) -> RenderResult<()> {
     let completed_counter = Arc::new(AtomicU64::new(0));
     // Existing bounded/scripted physics diagnostics keep their explicit direct
     // gameplay entry. Ordinary controller play starts in the native frontend.
-    if (controls_demo.is_none() && !ollie_demo && completion_limit.is_none())
+    if (controls_demo.is_none() && !ollie_demo && completion_limit.is_none() && !test_harness.drives_pad())
+        || test_harness_main_menu
         || matches!(controls_demo,Some(ControlsDemo::MainMenu|ControlsDemo::MainMenuRoundtrip|ControlsDemo::MainMenuGameplay|ControlsDemo::MainMenuFreeskate|ControlsDemo::DisplaySettings|ControlsDemo::Career)) {
         session.start_main_menu(&mounts)?;
         if let Some(changelog) = crate::game_update::changelog() {
@@ -472,6 +475,7 @@ pub(crate) fn run(root: &std::path::Path) -> RenderResult<()> {
         ollie_spin_left,
         controls_demo,
         input_fuzz,
+        test_harness,
         frontend_demo_ticks: 0,
         replay_probe:std::env::var_os("SKATE2_DIAGNOSTIC_REPLAY_ENTRY").map(|_|replay_entry_probe::Probe::default()),
         update: crate::game_update::GameUpdate::start(),
@@ -520,7 +524,8 @@ pub(crate) fn run(root: &std::path::Path) -> RenderResult<()> {
     let completed = completed_counter.load(Ordering::Relaxed);
     // These diagnostics complete on the frontend clock while SIM is paused;
     // their menu/roundtrip assertions run in frame(), not on the SIM counter.
-    if matches!(controls_demo,Some(ControlsDemo::MainMenu|ControlsDemo::MainMenuRoundtrip|ControlsDemo::MainMenuGameplay|ControlsDemo::MainMenuFreeskate|ControlsDemo::DisplaySettings|ControlsDemo::Career)) {
+    if test_harness_main_menu
+        || matches!(controls_demo,Some(ControlsDemo::MainMenu|ControlsDemo::MainMenuRoundtrip|ControlsDemo::MainMenuGameplay|ControlsDemo::MainMenuFreeskate|ControlsDemo::DisplaySettings|ControlsDemo::Career)) {
         return Ok(());
     }
     if frame_limit.is_some() && completed == 0 {
@@ -572,6 +577,7 @@ struct LiveSkatingClient {
     ollie_spin_left: bool,
     controls_demo: Option<ControlsDemo>,
     input_fuzz: Option<crate::input_fuzz::InputFuzz>,
+    test_harness: crate::test_harness::TestHarness,
     frontend_demo_ticks: u64,
     replay_probe:Option<replay_entry_probe::Probe>,
     /// PC: a release build's updater (`game_update`).
@@ -1307,6 +1313,9 @@ impl LiveSkatingClient {
     }
 
     fn completion_reached(&self) -> bool {
+        if self.test_harness.completion_reached(self.completed_frames) {
+            return true;
+        }
         if let Some(probe)=&self.replay_probe {return probe.done;}
         if matches!(self.controls_demo,Some(ControlsDemo::DisplaySettings)) {
             let end = if std::env::var_os("SKATE2_DIAGNOSTIC_DISPLAY_WALL").is_some() {830} else {1500};
@@ -1358,7 +1367,8 @@ impl LiveSkatingClient {
     }
 
     fn completion_bound_active(&self) -> bool {
-        matches!(self.controls_demo,Some(ControlsDemo::MainMenu|ControlsDemo::MainMenuRoundtrip|ControlsDemo::MainMenuGameplay|ControlsDemo::MainMenuFreeskate|ControlsDemo::DisplaySettings|ControlsDemo::Career)) || self.completion_limit.is_some()
+        self.test_harness.has_completion_bound()
+            || matches!(self.controls_demo,Some(ControlsDemo::MainMenu|ControlsDemo::MainMenuRoundtrip|ControlsDemo::MainMenuGameplay|ControlsDemo::MainMenuFreeskate|ControlsDemo::DisplaySettings|ControlsDemo::Career)) || self.completion_limit.is_some()
             || matches!(self.controls_demo, Some(ControlsDemo::EditSkater | ControlsDemo::EditSkaterEyes | ControlsDemo::EditSkaterRoundtrip | ControlsDemo::EditSkaterCouch | ControlsDemo::EditSkaterStyles | ControlsDemo::EditSkaterSkate3Style | ControlsDemo::EditSkaterGender | ControlsDemo::EditSkaterPopup | ControlsDemo::EditSkaterRemoveShirt | ControlsDemo::MapTeleport))
     }
 
@@ -3653,6 +3663,33 @@ impl LiveSkatingClient {
         if let Some(fuzz) = self.input_fuzz.as_mut() {
             self.pad.demo_sample = Some(fuzz.sample(self.completed_frames));
         }
+        let harness_tick = self.test_harness.active_tick(self.completed_frames);
+        if let Some(sample) = self.test_harness.sample_for_tick(harness_tick) {
+            self.pad.demo_sample = Some(sample);
+        }
+        for action in self.test_harness.take_actions_for_tick(harness_tick) {
+            match action {
+                crate::test_harness::ScheduledAction::Capture => {
+                    crate::render_window::request_diagnostic_capture();
+                }
+                crate::test_harness::ScheduledAction::ToggleFullscreen => {
+                    let _ = self.session.toggle_fullscreen();
+                }
+                crate::test_harness::ScheduledAction::RequestMainMenu => {
+                    let _ = self.session.diagnostic_request_main_menu();
+                }
+                crate::test_harness::ScheduledAction::Travel { position, yaw } => {
+                    self.session.diagnostic_travel(position, yaw);
+                }
+                crate::test_harness::ScheduledAction::Teleport {
+                    position,
+                    on_board,
+                    yaw,
+                } => {
+                    let _ = self.session.diagnostic_teleport_to(position, on_board, yaw);
+                }
+            }
+        }
         let was_paused = self.session.pause_menu_snapshot().visible;
         self.session.sync_presentation_navigation(navigation)?;
         Ok(was_paused)
@@ -4100,6 +4137,17 @@ impl LiveSkatingClient {
                 }
                 // The completion limit is checked after EVERY completed tick,
                 // before sampling another input or running frame N+1.
+                self.test_harness.observe_tick(
+                    crate::test_harness::TickObservation {
+                        sim_tick: self.completed_frames,
+                        frontend_tick: self.frontend_demo_ticks,
+                        gameplay: true,
+                        focused: self.focused,
+                        position: self.frame_timings.position,
+                        state_ids: self.session.diagnostic_state_ids(),
+                    },
+                    now,
+                )?;
                 if self.completion_reached() {
                     if let Some(start) = self.controlled_run_start.take() {
                         let wall_seconds = start.elapsed().as_secs_f64();
@@ -4114,6 +4162,22 @@ impl LiveSkatingClient {
                     }
                     return Ok(true);
                 }
+            }
+        }
+        if !self.gameplay {
+            self.test_harness.observe_tick(
+                crate::test_harness::TickObservation {
+                    sim_tick: self.completed_frames,
+                    frontend_tick: self.frontend_demo_ticks,
+                    gameplay: false,
+                    focused: self.focused,
+                    position: self.frame_timings.position,
+                    state_ids: self.session.diagnostic_state_ids(),
+                },
+                now,
+            )?;
+            if self.completion_reached() {
+                return Ok(true);
             }
         }
         Ok(false)

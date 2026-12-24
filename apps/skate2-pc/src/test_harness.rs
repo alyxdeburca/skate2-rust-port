@@ -1,0 +1,893 @@
+//! Deterministic agent test harness (`--test-script <file>`, `SKATE2_TEST_INVARIANTS=1`,
+//! `SKATE2_TEST_EVENTS=<path>`).
+//!
+//! Inert during ordinary player launches. When enabled, drives timed `XboxPadSample` inputs and
+//! window/world actions from a plain-text scenario file, checks per-tick runtime invariants
+//! (finite transforms, world floor guard, focused redraw stall guard), emits structured JSONL
+//! tick telemetry, and validates final assertions on completion.
+
+use skate2_core::XboxPadSample;
+use std::{
+    collections::BTreeSet,
+    fs::{self, File},
+    io::{BufWriter, Write as _},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+/// Where a scripted test scenario begins.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum StartMode {
+    /// Start in direct controlled gameplay (default for physics/trick scenarios).
+    #[default]
+    Gameplay,
+    /// Start at the native Main Menu frontend.
+    MainMenu,
+}
+
+/// Timed controller input over the half-open tick interval `[start, end)`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PadSpan {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) buttons: u16,
+    pub(crate) left_trigger: u8,
+    pub(crate) right_trigger: u8,
+    pub(crate) left_x: i16,
+    pub(crate) left_y: i16,
+    pub(crate) right_x: i16,
+    pub(crate) right_y: i16,
+}
+
+/// Non-pad host or diagnostic actions triggered on an exact tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum ScheduledAction {
+    Capture,
+    ToggleFullscreen,
+    RequestMainMenu,
+    Travel {
+        position: [f32; 3],
+        yaw: f32,
+    },
+    Teleport {
+        position: [f32; 3],
+        on_board: bool,
+        yaw: f32,
+    },
+}
+
+/// Runtime invariant configuration checked on every observed tick.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct InvariantConfig {
+    pub(crate) enabled: bool,
+    pub(crate) finite_position: bool,
+    pub(crate) min_y: Option<f32>,
+    pub(crate) max_stall_ms: Option<u64>,
+}
+
+impl Default for InvariantConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            finite_position: true,
+            min_y: Some(-500.0),
+            max_stall_ms: None,
+        }
+    }
+}
+
+/// Final assertions checked once a scenario reaches its completion bound.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct ScenarioAssertions {
+    pub(crate) min_ticks: Option<u64>,
+    pub(crate) actions_seen: Vec<u16>,
+    pub(crate) physicals_seen: Vec<i32>,
+    pub(crate) min_position_moved: Option<f32>,
+}
+
+/// Parsed `--test-script` scenario definition.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct TestScenario {
+    pub(crate) start: StartMode,
+    pub(crate) max_ticks: Option<u64>,
+    pub(crate) pad_spans: Vec<PadSpan>,
+    pub(crate) actions: Vec<(u64, ScheduledAction)>,
+    pub(crate) invariants: InvariantConfig,
+    pub(crate) assertions: ScenarioAssertions,
+}
+
+/// One tick observation passed from `LiveSkatingClient` into [`TestHarness`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TickObservation {
+    pub(crate) sim_tick: u64,
+    pub(crate) frontend_tick: u64,
+    pub(crate) gameplay: bool,
+    pub(crate) focused: bool,
+    pub(crate) position: [f32; 3],
+    pub(crate) state_ids: Option<(u16, u16, i32)>,
+}
+
+/// Active harness state owned by `LiveSkatingClient`.
+pub(crate) struct TestHarness {
+    scenario: Option<TestScenario>,
+    invariants: InvariantConfig,
+    events: Option<BufWriter<File>>,
+    observed_ticks: u64,
+    first_gameplay_position: Option<[f32; 3]>,
+    last_gameplay_position: Option<[f32; 3]>,
+    actions_seen: BTreeSet<u16>,
+    physicals_seen: BTreeSet<i32>,
+    last_focused_tick_at: Option<Instant>,
+    last_dispatched_action_tick: Option<u64>,
+    finalized: bool,
+}
+
+impl TestHarness {
+    /// Loads the harness from CLI arguments (`--test-script <path>`) and environment variables
+    /// (`SKATE2_TEST_SCRIPT`, `SKATE2_TEST_INVARIANTS`, `SKATE2_TEST_EVENTS`).
+    pub(crate) fn from_args_and_env(args: &[String]) -> Result<Self, String> {
+        let script_path = find_arg_value(args, "--test-script")?
+            .or_else(|| std::env::var_os("SKATE2_TEST_SCRIPT").map(PathBuf::from));
+        let scenario = match script_path {
+            Some(path) => Some(load_scenario(&path)?),
+            None => None,
+        };
+        let mut invariants = scenario.as_ref().map_or_else(InvariantConfig::default, |s| s.invariants);
+        if env_flag_enabled("SKATE2_TEST_INVARIANTS") {
+            invariants.enabled = true;
+        }
+        let events = match std::env::var_os("SKATE2_TEST_EVENTS") {
+            Some(path) if !path.is_empty() => {
+                let path = PathBuf::from(path);
+                if let Some(parent) = path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)
+                        .map_err(|error| format!("create test event dir {}: {error}", parent.display()))?;
+                }
+                let file = File::create(&path)
+                    .map_err(|error| format!("create test events {}: {error}", path.display()))?;
+                Some(BufWriter::new(file))
+            }
+            _ => None,
+        };
+        Ok(Self {
+            scenario,
+            invariants,
+            events,
+            observed_ticks: 0,
+            first_gameplay_position: None,
+            last_gameplay_position: None,
+            actions_seen: BTreeSet::new(),
+            physicals_seen: BTreeSet::new(),
+            last_focused_tick_at: None,
+            last_dispatched_action_tick: None,
+            finalized: false,
+        })
+    }
+
+    /// True when a `--test-script` scenario drives pad input.
+    pub(crate) fn drives_pad(&self) -> bool {
+        self.scenario.is_some()
+    }
+
+    /// True when the scenario requested starting at the Main Menu frontend.
+    pub(crate) fn starts_in_main_menu(&self) -> bool {
+        self.scenario
+            .as_ref()
+            .is_some_and(|scenario| scenario.start == StartMode::MainMenu)
+    }
+
+    /// True when the scenario specifies a finite tick bound (`max_ticks`).
+    pub(crate) fn has_completion_bound(&self) -> bool {
+        self.scenario
+            .as_ref()
+            .is_some_and(|scenario| scenario.max_ticks.is_some())
+    }
+
+    /// Returns the tick index driving the scenario (`observed_ticks` in Main Menu mode,
+    /// `sim_tick` in direct Gameplay mode).
+    pub(crate) fn active_tick(&self, sim_tick: u64) -> u64 {
+        if self.starts_in_main_menu() {
+            self.observed_ticks
+        } else {
+            sim_tick
+        }
+    }
+
+    /// True once the scenario's `max_ticks` bound has been reached.
+    pub(crate) fn completion_reached(&self, sim_tick: u64) -> bool {
+        let Some(limit) = self.scenario.as_ref().and_then(|scenario| scenario.max_ticks) else {
+            return false;
+        };
+        self.active_tick(sim_tick) >= limit
+    }
+
+    /// Synthesizes the controller 0 sample for `tick` when a scenario is active.
+    pub(crate) fn sample_for_tick(&self, tick: u64) -> Option<XboxPadSample> {
+        let scenario = self.scenario.as_ref()?;
+        let mut sample = neutral_pad_sample();
+        for span in &scenario.pad_spans {
+            if (span.start..span.end).contains(&tick) {
+                sample.buttons |= span.buttons;
+                if span.left_trigger != 0 {
+                    sample.left_trigger = span.left_trigger;
+                }
+                if span.right_trigger != 0 {
+                    sample.right_trigger = span.right_trigger;
+                }
+                if span.left_x != 0 {
+                    sample.left_x = span.left_x;
+                }
+                if span.left_y != 0 {
+                    sample.left_y = span.left_y;
+                }
+                if span.right_x != 0 {
+                    sample.right_x = span.right_x;
+                }
+                if span.right_y != 0 {
+                    sample.right_y = span.right_y;
+                }
+            }
+        }
+        Some(sample)
+    }
+
+    /// Returns scheduled non-pad actions due at `tick`, firing at most once per tick.
+    pub(crate) fn take_actions_for_tick(&mut self, tick: u64) -> Vec<ScheduledAction> {
+        if self.last_dispatched_action_tick == Some(tick) {
+            return Vec::new();
+        }
+        self.last_dispatched_action_tick = Some(tick);
+        let Some(scenario) = &self.scenario else {
+            return Vec::new();
+        };
+        scenario
+            .actions
+            .iter()
+            .filter_map(|(at, action)| (*at == tick).then_some(*action))
+            .collect()
+    }
+
+    /// Checks runtime invariants, records telemetry, and validates final assertions upon
+    /// reaching `max_ticks`.
+    pub(crate) fn observe_tick(
+        &mut self,
+        observation: TickObservation,
+        now: Instant,
+    ) -> Result<(), String> {
+        if !self.invariants.enabled && self.events.is_none() && self.scenario.is_none() {
+            return Ok(());
+        }
+        self.observed_ticks += 1;
+        if observation.gameplay {
+            if self.first_gameplay_position.is_none() {
+                self.first_gameplay_position = Some(observation.position);
+            }
+            self.last_gameplay_position = Some(observation.position);
+        }
+        if let Some((action, _, physical)) = observation.state_ids {
+            self.actions_seen.insert(action);
+            self.physicals_seen.insert(physical);
+        }
+        self.write_tick_event(observation)?;
+        if self.invariants.enabled {
+            self.check_invariants(observation, now)?;
+        }
+        if !self.finalized && self.completion_reached(observation.sim_tick) {
+            self.finalized = true;
+            self.verify_assertions(observation)?;
+        }
+        Ok(())
+    }
+
+    fn check_invariants(&mut self, observation: TickObservation, now: Instant) -> Result<(), String> {
+        if self.invariants.finite_position && observation.gameplay {
+            let [x, y, z] = observation.position;
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+                let message = format!(
+                    "invariant violation at sim_tick={}: non-finite position [{x}, {y}, {z}] states={:?}",
+                    observation.sim_tick, observation.state_ids
+                );
+                let _ = self.write_violation(&message);
+                return Err(message);
+            }
+            if let Some(min_y) = self.invariants.min_y
+                && y < min_y
+            {
+                let message = format!(
+                    "invariant violation at sim_tick={}: position y={y} fell below min_y={min_y} states={:?}",
+                    observation.sim_tick, observation.state_ids
+                );
+                let _ = self.write_violation(&message);
+                return Err(message);
+            }
+        }
+        if let Some(max_stall_ms) = self.invariants.max_stall_ms {
+            if observation.focused {
+                if let Some(previous) = self.last_focused_tick_at {
+                    let elapsed = now.saturating_duration_since(previous);
+                    if elapsed > Duration::from_millis(max_stall_ms) {
+                        let message = format!(
+                            "invariant violation at sim_tick={}: focused tick stall {}ms exceeded max_stall_ms={max_stall_ms}",
+                            observation.sim_tick,
+                            elapsed.as_millis()
+                        );
+                        let _ = self.write_violation(&message);
+                        return Err(message);
+                    }
+                }
+                self.last_focused_tick_at = Some(now);
+            } else {
+                self.last_focused_tick_at = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_assertions(&mut self, observation: TickObservation) -> Result<(), String> {
+        let Some(assertions) = self.scenario.as_ref().map(|scenario| scenario.assertions.clone())
+        else {
+            return Ok(());
+        };
+        let active_tick = self.active_tick(observation.sim_tick);
+        if let Some(min_ticks) = assertions.min_ticks
+            && active_tick < min_ticks
+        {
+            let message = format!("assertion failed: active_tick={active_tick} < min_ticks={min_ticks}");
+            let _ = self.write_violation(&message);
+            return Err(message);
+        }
+        for expected in &assertions.actions_seen {
+            if !self.actions_seen.contains(expected) {
+                let message = format!(
+                    "assertion failed: expected action state {expected} never occurred (seen={:?})",
+                    self.actions_seen
+                );
+                let _ = self.write_violation(&message);
+                return Err(message);
+            }
+        }
+        for expected in &assertions.physicals_seen {
+            if !self.physicals_seen.contains(expected) {
+                let message = format!(
+                    "assertion failed: expected physical state {expected} never occurred (seen={:?})",
+                    self.physicals_seen
+                );
+                let _ = self.write_violation(&message);
+                return Err(message);
+            }
+        }
+        if let Some(min_moved) = assertions.min_position_moved {
+            let moved = match (self.first_gameplay_position, self.last_gameplay_position) {
+                (Some(a), Some(b)) => {
+                    let dx = b[0] - a[0];
+                    let dy = b[1] - a[1];
+                    let dz = b[2] - a[2];
+                    (dx * dx + dy * dy + dz * dz).sqrt()
+                }
+                _ => 0.0,
+            };
+            if moved < min_moved {
+                let message = format!(
+                    "assertion failed: skater moved {moved:.3}m < assert_position_moved={min_moved:.3}m"
+                );
+                let _ = self.write_violation(&message);
+                return Err(message);
+            }
+        }
+        self.write_summary(observation)?;
+        Ok(())
+    }
+
+    fn write_tick_event(&mut self, observation: TickObservation) -> Result<(), String> {
+        let Some(writer) = self.events.as_mut() else {
+            return Ok(());
+        };
+        let [x, y, z] = observation.position;
+        let state_json = match observation.state_ids {
+            Some((action, motion, physical)) => {
+                format!(r#""action":{action},"motion":{motion},"physical":{physical}"#)
+            }
+            None => r#""action":null,"motion":null,"physical":null"#.to_owned(),
+        };
+        writeln!(
+            writer,
+            r#"{{"type":"tick","sim_tick":{},"frontend_tick":{},"gameplay":{},"focused":{},"pos":[{},{},{}],{}}}"#,
+            observation.sim_tick,
+            observation.frontend_tick,
+            observation.gameplay,
+            observation.focused,
+            json_f32(x),
+            json_f32(y),
+            json_f32(z),
+            state_json
+        )
+        .map_err(|error| format!("write test event: {error}"))
+    }
+
+    fn write_summary(&mut self, observation: TickObservation) -> Result<(), String> {
+        let Some(writer) = self.events.as_mut() else {
+            return Ok(());
+        };
+        writeln!(
+            writer,
+            r#"{{"type":"summary","status":"pass","observed_ticks":{},"sim_tick":{},"frontend_tick":{}}}"#,
+            self.observed_ticks, observation.sim_tick, observation.frontend_tick
+        )
+        .and_then(|()| writer.flush())
+        .map_err(|error| format!("write test summary: {error}"))
+    }
+
+    fn write_violation(&mut self, message: &str) -> Result<(), String> {
+        let Some(writer) = self.events.as_mut() else {
+            return Ok(());
+        };
+        writeln!(
+            writer,
+            r#"{{"type":"violation","message":"{}"}}"#,
+            escape_json(message)
+        )
+        .and_then(|()| writer.flush())
+        .map_err(|error| format!("write test violation: {error}"))
+    }
+}
+
+fn neutral_pad_sample() -> XboxPadSample {
+    XboxPadSample {
+        buttons: 0,
+        left_trigger: 0,
+        right_trigger: 0,
+        left_x: 0,
+        left_y: 0,
+        right_x: 0,
+        right_y: 0,
+    }
+}
+
+fn env_flag_enabled(name: &str) -> bool {
+    std::env::var(name)
+        .is_ok_and(|value| matches!(value.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+fn find_arg_value(args: &[String], flag: &str) -> Result<Option<PathBuf>, String> {
+    let Some(index) = args.iter().position(|arg| arg == flag) else {
+        return Ok(None);
+    };
+    let value = args
+        .get(index + 1)
+        .ok_or_else(|| format!("{flag} requires a file path"))?;
+    Ok(Some(PathBuf::from(value)))
+}
+
+fn load_scenario(path: &Path) -> Result<TestScenario, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|error| format!("read test scenario {}: {error}", path.display()))?;
+    parse_scenario(&text).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Parses a plain-text scenario script into a [`TestScenario`].
+pub(crate) fn parse_scenario(text: &str) -> Result<TestScenario, String> {
+    let mut scenario = TestScenario::default();
+    for (index, raw_line) in text.lines().enumerate() {
+        let line_no = index + 1;
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        parse_directive(&mut scenario, &tokens)
+            .map_err(|error| format!("line {line_no}: {error}"))?;
+    }
+    Ok(scenario)
+}
+
+fn parse_directive(scenario: &mut TestScenario, tokens: &[&str]) -> Result<(), String> {
+    match tokens {
+        ["start", "gameplay"] => scenario.start = StartMode::Gameplay,
+        ["start", "main-menu"] => scenario.start = StartMode::MainMenu,
+        ["max_ticks", value] => {
+            let parsed = value
+                .parse::<u64>()
+                .map_err(|_| format!("invalid max_ticks '{value}'"))?;
+            if parsed == 0 {
+                return Err("max_ticks must be positive".to_owned());
+            }
+            scenario.max_ticks = Some(parsed);
+        }
+        ["pad", range, rest @ ..] => {
+            scenario.pad_spans.push(parse_pad_span(range, rest)?);
+        }
+        ["capture", tick] => {
+            scenario
+                .actions
+                .push((parse_u64(tick, "capture tick")?, ScheduledAction::Capture));
+        }
+        ["fullscreen", tick] => {
+            scenario.actions.push((
+                parse_u64(tick, "fullscreen tick")?,
+                ScheduledAction::ToggleFullscreen,
+            ));
+        }
+        ["main_menu", tick] => {
+            scenario.actions.push((
+                parse_u64(tick, "main_menu tick")?,
+                ScheduledAction::RequestMainMenu,
+            ));
+        }
+        ["travel", tick, x, y, z, yaw] => {
+            let at = parse_u64(tick, "travel tick")?;
+            let position = [parse_f32(x, "x")?, parse_f32(y, "y")?, parse_f32(z, "z")?];
+            let yaw = parse_f32(yaw, "yaw")?;
+            scenario
+                .actions
+                .push((at, ScheduledAction::Travel { position, yaw }));
+        }
+        ["teleport", tick, x, y, z, on_board, yaw] => {
+            let at = parse_u64(tick, "teleport tick")?;
+            let position = [parse_f32(x, "x")?, parse_f32(y, "y")?, parse_f32(z, "z")?];
+            let on_board = match *on_board {
+                "1" | "true" => true,
+                "0" | "false" => false,
+                other => return Err(format!("invalid on_board '{other}' (expected 0/1/true/false)")),
+            };
+            let yaw = parse_f32(yaw, "yaw")?;
+            scenario.actions.push((
+                at,
+                ScheduledAction::Teleport {
+                    position,
+                    on_board,
+                    yaw,
+                },
+            ));
+        }
+        ["invariants", rest @ ..] => parse_invariants(&mut scenario.invariants, rest)?,
+        ["assert_min_ticks", value] => {
+            scenario.assertions.min_ticks = Some(parse_u64(value, "assert_min_ticks")?);
+        }
+        ["assert_action_seen", value] => {
+            let id = value
+                .parse::<u16>()
+                .map_err(|_| format!("invalid action id '{value}'"))?;
+            scenario.assertions.actions_seen.push(id);
+        }
+        ["assert_physical_seen", value] => {
+            let id = value
+                .parse::<i32>()
+                .map_err(|_| format!("invalid physical id '{value}'"))?;
+            scenario.assertions.physicals_seen.push(id);
+        }
+        ["assert_position_moved", value] => {
+            scenario.assertions.min_position_moved = Some(parse_f32(value, "assert_position_moved")?);
+        }
+        _ => return Err(format!("unknown directive '{}'", tokens.join(" "))),
+    }
+    Ok(())
+}
+
+fn parse_pad_span(range: &str, fields: &[&str]) -> Result<PadSpan, String> {
+    let (start, end) = range
+        .split_once("..")
+        .ok_or_else(|| format!("pad range '{range}' must use start..end"))?;
+    let start = parse_u64(start, "pad start")?;
+    let end = parse_u64(end, "pad end")?;
+    if end <= start {
+        return Err(format!("pad range {start}..{end} must have end > start"));
+    }
+    let mut span = PadSpan {
+        start,
+        end,
+        buttons: 0,
+        left_trigger: 0,
+        right_trigger: 0,
+        left_x: 0,
+        left_y: 0,
+        right_x: 0,
+        right_y: 0,
+    };
+    for field in fields {
+        let (key, value) = field
+            .split_once('=')
+            .ok_or_else(|| format!("pad field '{field}' must be key=value"))?;
+        match key {
+            "buttons" => span.buttons = parse_u16_hex_or_dec(value)?,
+            "lt" => span.left_trigger = value.parse().map_err(|_| format!("invalid lt '{value}'"))?,
+            "rt" => span.right_trigger = value.parse().map_err(|_| format!("invalid rt '{value}'"))?,
+            "lx" => span.left_x = value.parse().map_err(|_| format!("invalid lx '{value}'"))?,
+            "ly" => span.left_y = value.parse().map_err(|_| format!("invalid ly '{value}'"))?,
+            "rx" => span.right_x = value.parse().map_err(|_| format!("invalid rx '{value}'"))?,
+            "ry" => span.right_y = value.parse().map_err(|_| format!("invalid ry '{value}'"))?,
+            other => return Err(format!("unknown pad field '{other}'")),
+        }
+    }
+    Ok(span)
+}
+
+fn parse_invariants(config: &mut InvariantConfig, fields: &[&str]) -> Result<(), String> {
+    config.enabled = true;
+    for field in fields {
+        let (key, value) = field
+            .split_once('=')
+            .ok_or_else(|| format!("invariant field '{field}' must be key=value"))?;
+        match key {
+            "finite_position" => {
+                config.finite_position = match value {
+                    "true" | "1" => true,
+                    "false" | "0" => false,
+                    _ => return Err(format!("invalid finite_position '{value}'")),
+                };
+            }
+            "min_y" => {
+                config.min_y = if value == "none" {
+                    None
+                } else {
+                    Some(parse_f32(value, "min_y")?)
+                };
+            }
+            "max_stall_ms" => {
+                config.max_stall_ms = if value == "none" {
+                    None
+                } else {
+                    Some(parse_u64(value, "max_stall_ms")?)
+                };
+            }
+            other => return Err(format!("unknown invariant field '{other}'")),
+        }
+    }
+    Ok(())
+}
+
+fn parse_u64(value: &str, label: &str) -> Result<u64, String> {
+    value
+        .parse::<u64>()
+        .map_err(|_| format!("invalid {label} '{value}'"))
+}
+
+fn parse_f32(value: &str, label: &str) -> Result<f32, String> {
+    value
+        .parse::<f32>()
+        .map_err(|_| format!("invalid {label} '{value}'"))
+}
+
+fn parse_u16_hex_or_dec(value: &str) -> Result<u16, String> {
+    if let Some(hex) = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
+        u16::from_str_radix(hex, 16).map_err(|_| format!("invalid hex buttons '{value}'"))
+    } else {
+        value
+            .parse::<u16>()
+            .map_err(|_| format!("invalid buttons '{value}'"))
+    }
+}
+
+fn json_f32(value: f32) -> String {
+    if value.is_finite() {
+        format!("{value:.4}")
+    } else {
+        "null".to_owned()
+    }
+}
+
+fn escape_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str(r#"\""#),
+            '\\' => out.push_str(r"\\"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => out.push_str(r"\r"),
+            '\t' => out.push_str(r"\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_full_scenario_and_overlays_pad_spans() {
+        let script = r"
+            # Sample gameplay scenario
+            start gameplay
+            max_ticks 120
+            invariants finite_position=true min_y=-250.5 max_stall_ms=2000
+            pad 10..40 buttons=0x1000 lt=255 lx=16000
+            pad 20..30 buttons=0x0100 ry=-32000
+            capture 35
+            fullscreen 50
+            travel 60 1.5 2.5 -3.0 0.75
+            teleport 70 4.0 5.0 6.0 1 1.25
+            main_menu 100
+            assert_min_ticks 120
+            assert_action_seen 48
+            assert_physical_seen 100
+            assert_position_moved 1.5
+        ";
+        let scenario = parse_scenario(script).expect("scenario parses");
+        assert_eq!(scenario.start, StartMode::Gameplay);
+        assert_eq!(scenario.max_ticks, Some(120));
+        assert!(scenario.invariants.enabled);
+        assert_eq!(scenario.invariants.min_y, Some(-250.5));
+        assert_eq!(scenario.invariants.max_stall_ms, Some(2000));
+        assert_eq!(scenario.actions.len(), 5);
+        assert_eq!(scenario.assertions.min_ticks, Some(120));
+        assert_eq!(scenario.assertions.actions_seen, vec![48]);
+        assert_eq!(scenario.assertions.physicals_seen, vec![100]);
+
+        let harness = TestHarness {
+            scenario: Some(scenario),
+            invariants: InvariantConfig::default(),
+            events: None,
+            observed_ticks: 0,
+            first_gameplay_position: None,
+            last_gameplay_position: None,
+            actions_seen: BTreeSet::new(),
+            physicals_seen: BTreeSet::new(),
+            last_focused_tick_at: None,
+            last_dispatched_action_tick: None,
+            finalized: false,
+        };
+        let overlap = harness.sample_for_tick(25).expect("sample at 25");
+        assert_eq!(overlap.buttons, 0x1100);
+        assert_eq!(overlap.left_trigger, 255);
+        assert_eq!(overlap.left_x, 16000);
+        assert_eq!(overlap.right_y, -32000);
+        let neutral = harness.sample_for_tick(5).expect("sample at 5");
+        assert_eq!(neutral.buttons, 0);
+        assert_eq!(neutral.left_x, 0);
+    }
+
+    #[test]
+    fn invariant_watchdog_rejects_nan_and_out_of_world() {
+        let mut harness = TestHarness {
+            scenario: None,
+            invariants: InvariantConfig {
+                enabled: true,
+                finite_position: true,
+                min_y: Some(-100.0),
+                max_stall_ms: None,
+            },
+            events: None,
+            observed_ticks: 0,
+            first_gameplay_position: None,
+            last_gameplay_position: None,
+            actions_seen: BTreeSet::new(),
+            physicals_seen: BTreeSet::new(),
+            last_focused_tick_at: None,
+            last_dispatched_action_tick: None,
+            finalized: false,
+        };
+        let now = Instant::now();
+        harness
+            .observe_tick(
+                TickObservation {
+                    sim_tick: 1,
+                    frontend_tick: 0,
+                    gameplay: true,
+                    focused: true,
+                    position: [0.0, 1.0, 0.0],
+                    state_ids: Some((48, 1, 100)),
+                },
+                now,
+            )
+            .expect("valid tick passes");
+
+        let nan_err = harness
+            .observe_tick(
+                TickObservation {
+                    sim_tick: 2,
+                    frontend_tick: 0,
+                    gameplay: true,
+                    focused: true,
+                    position: [f32::NAN, 1.0, 0.0],
+                    state_ids: Some((48, 1, 100)),
+                },
+                now,
+            )
+            .expect_err("NaN must fail");
+        assert!(nan_err.contains("non-finite position"));
+
+        let floor_err = harness
+            .observe_tick(
+                TickObservation {
+                    sim_tick: 3,
+                    frontend_tick: 0,
+                    gameplay: true,
+                    focused: true,
+                    position: [0.0, -150.0, 0.0],
+                    state_ids: Some((48, 1, 100)),
+                },
+                now,
+            )
+            .expect_err("fall below min_y must fail");
+        assert!(floor_err.contains("fell below min_y"));
+    }
+
+    #[test]
+    fn final_assertions_pass_and_fail_accurately() {
+        let script = "
+            max_ticks 2
+            assert_min_ticks 2
+            assert_action_seen 48
+            assert_physical_seen 100
+            assert_position_moved 2.0
+        ";
+        let scenario = parse_scenario(script).expect("parses");
+        let mut harness = TestHarness {
+            scenario: Some(scenario.clone()),
+            invariants: InvariantConfig::default(),
+            events: None,
+            observed_ticks: 0,
+            first_gameplay_position: None,
+            last_gameplay_position: None,
+            actions_seen: BTreeSet::new(),
+            physicals_seen: BTreeSet::new(),
+            last_focused_tick_at: None,
+            last_dispatched_action_tick: None,
+            finalized: false,
+        };
+        let now = Instant::now();
+        harness
+            .observe_tick(
+                TickObservation {
+                    sim_tick: 1,
+                    frontend_tick: 0,
+                    gameplay: true,
+                    focused: true,
+                    position: [0.0, 0.0, 0.0],
+                    state_ids: Some((48, 0, 100)),
+                },
+                now,
+            )
+            .expect("tick 1");
+        harness
+            .observe_tick(
+                TickObservation {
+                    sim_tick: 2,
+                    frontend_tick: 0,
+                    gameplay: true,
+                    focused: true,
+                    position: [3.0, 0.0, 0.0],
+                    state_ids: Some((48, 0, 100)),
+                },
+                now,
+            )
+            .expect("tick 2 passes assertions");
+
+        let mut failing = TestHarness {
+            scenario: Some(scenario),
+            invariants: InvariantConfig::default(),
+            events: None,
+            observed_ticks: 0,
+            first_gameplay_position: None,
+            last_gameplay_position: None,
+            actions_seen: BTreeSet::new(),
+            physicals_seen: BTreeSet::new(),
+            last_focused_tick_at: None,
+            last_dispatched_action_tick: None,
+            finalized: false,
+        };
+        failing
+            .observe_tick(
+                TickObservation {
+                    sim_tick: 2,
+                    frontend_tick: 0,
+                    gameplay: true,
+                    focused: true,
+                    position: [0.0, 0.0, 0.0],
+                    state_ids: Some((1, 0, 100)),
+                },
+                now,
+            )
+            .expect_err("missing action 48 must fail");
+    }
+
+    #[test]
+    fn rejects_invalid_scenario_syntax() {
+        assert!(parse_scenario("max_ticks 0").is_err());
+        assert!(parse_scenario("pad 20..10 buttons=0x1000").is_err());
+        assert!(parse_scenario("unknown_directive 123").is_err());
+    }
+}
