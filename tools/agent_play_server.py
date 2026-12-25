@@ -79,7 +79,9 @@ class GameSession:
         env["SKATE2_SAVE_ROOT"] = str(SAVE_DIR)
         env["SKATE2_AGENT_CONTROL"] = str(CTL_DIR)
         env["SKATE2_TEST_INVARIANTS"] = "1"
-        env["SKATE2_DIAGNOSTIC_WINDOW_SIZE"] = "1280x720"
+        env["SKATE2_DIAGNOSTIC_WINDOW_SIZE"] = "854x480"
+        env["SKATE2_DIAGNOSTIC_BACKGROUND_WINDOW"] = "1"
+        env["SKATE2_NO_MSAA"] = "1"
         if start_gameplay:
             env["SKATE2_AGENT_START_GAMEPLAY"] = "1"
         else:
