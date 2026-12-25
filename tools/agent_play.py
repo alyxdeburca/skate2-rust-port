@@ -150,6 +150,24 @@ def main(argv: list[str]) -> int:
 
     sub.add_parser("fullscreen", help="Toggle fullscreen and advance 30 ticks")
 
+    p_signup = sub.add_parser("sign-up", help="Sign up for a named campaign challenge (e.g. m_1a_03_tutorial_fliptricks)")
+    p_signup.add_argument("challenge")
+    p_signup.add_argument("--wait", type=int, default=60)
+
+    p_complete = sub.add_parser("complete-challenge", help="Mark a named progression challenge complete (for checkpoint setup)")
+    p_complete.add_argument("challenge")
+    p_complete.add_argument("--wait", type=int, default=30)
+
+    p_activate = sub.add_parser("activate-challenge", help="Activate a challenge by title")
+    p_activate.add_argument("title")
+    p_activate.add_argument("--wait", type=int, default=60)
+
+    sub.add_parser("abandon-challenge", help="Abandon the currently running challenge")
+    sub.add_parser("force-objectives", help="Force active challenge objectives complete (diagnostic fallback)")
+
+    p_cash = sub.add_parser("add-cash", help="Add career cash")
+    p_cash.add_argument("amount", type=int)
+
     p_restart = sub.add_parser("restart", help="Restart skate2-pc cleanly")
     p_restart.add_argument("--fresh-save", action="store_true")
     p_restart.add_argument("--gameplay", action="store_true")
@@ -228,6 +246,18 @@ def main(argv: list[str]) -> int:
         cmd_text = f"ticks {args.wait}\ntravel {args.x} {args.y} {args.z} {args.yaw}\n"
     elif args.action == "fullscreen":
         cmd_text = "ticks 30\nfullscreen\n"
+    elif args.action == "sign-up":
+        cmd_text = f"ticks {args.wait}\nsign_up {args.challenge}\n"
+    elif args.action == "complete-challenge":
+        cmd_text = f"ticks {args.wait}\ncomplete_challenge {args.challenge}\n"
+    elif args.action == "activate-challenge":
+        cmd_text = f"ticks {args.wait}\nactivate_challenge {args.title}\n"
+    elif args.action == "abandon-challenge":
+        cmd_text = "ticks 45\nabandon_challenge\n"
+    elif args.action == "force-objectives":
+        cmd_text = "ticks 45\nforce_objectives\n"
+    elif args.action == "add-cash":
+        cmd_text = f"ticks 15\nadd_cash {args.amount}\n"
     elif args.action == "cmd":
         cmd_text = args.text if args.text.endswith("\n") else args.text + "\n"
     else:

@@ -1461,9 +1461,17 @@ impl LiveSkatingClient {
                 scene.unchanged = true;
                 return Ok(());
             }
+            // Frontend fades, FMVs, and screen transitions rely on `acknowledge_frontend_frame_presented`
+            // advancing between ticks; step 1 tick per redraw when not in active gameplay (or while
+            // fading), and fast-forward up to 30 ticks per redraw during normal gameplay.
+            let max_batch = if self.gameplay && scene.frontend_fade_alpha == 0.0 && !self.session.movie_state_open() {
+                30
+            } else {
+                1
+            };
             let mut ticks_this_redraw = 0;
             let mut step_done = false;
-            while self.test_harness.interactive_ticks_remaining() > 0 && ticks_this_redraw < 60 {
+            while self.test_harness.interactive_ticks_remaining() > 0 && ticks_this_redraw < max_batch {
                 ticks_this_redraw += 1;
                 let was_paused = self.stage_tick(&view.navigation())?;
                 let record = self.run_tick(was_paused);
@@ -1474,6 +1482,9 @@ impl LiveSkatingClient {
                 }
             }
             self.finish_redraw(view, renderer, scene, now, 0)?;
+            // In interactive headless stepping, always acknowledge frontend fade presentation so
+            // New Career / Free Skate / CAS fades complete cleanly without waiting for display swaps.
+            self.session.acknowledge_frontend_frame_presented(scene.frontend_fade_alpha);
             if step_done {
                 let snapshot = self.build_agent_state_snapshot();
                 self.test_harness.queue_interactive_capture(snapshot);
@@ -3716,10 +3727,22 @@ impl LiveSkatingClient {
                     self.session.extras_text_input(TextInput::Accept);
                 }
                 crate::test_harness::ScheduledAction::ActivateChallenge(title) => {
-                    let _ = self.session.diagnostic_activate_challenge(&title);
+                    eprintln!("agent: activate_challenge {title}: {}", self.session.diagnostic_activate_challenge(&title));
+                }
+                crate::test_harness::ScheduledAction::SignUpChallenge(name) => {
+                    eprintln!("agent: sign_up {name}: {}", self.session.diagnostic_sign_up_challenge(&name));
+                }
+                crate::test_harness::ScheduledAction::CompleteChallenge(name) => {
+                    eprintln!("agent: complete_challenge {name}: {}", self.session.diagnostic_complete_challenge(&name));
+                }
+                crate::test_harness::ScheduledAction::AbandonChallenge => {
+                    eprintln!("agent: abandon_challenge: {}", self.session.diagnostic_abandon_challenge());
+                }
+                crate::test_harness::ScheduledAction::AddCash(amount) => {
+                    eprintln!("agent: add_cash {amount}: {}", self.session.diagnostic_add_cash(amount));
                 }
                 crate::test_harness::ScheduledAction::ForceObjectives => {
-                    let _ = self.session.diagnostic_force_objectives();
+                    eprintln!("agent: force_objectives: {:?}", self.session.diagnostic_force_objectives());
                 }
                 crate::test_harness::ScheduledAction::Travel { position, yaw } => {
                     self.session.diagnostic_travel(position, yaw);
@@ -4242,6 +4265,7 @@ impl LiveSkatingClient {
             sim_tick: self.completed_frames,
             observed_ticks: self.test_harness.active_tick(self.completed_frames),
             gameplay: self.gameplay,
+            movie_open: self.session.movie_state_open(),
             main_menu_visible: menu.is_some(),
             name_prompt_open: menu.as_ref().is_some_and(|m| m.name_prompt.is_some()),
             nickname_prompt_open: menu.as_ref().is_some_and(|m| m.nickname_prompt.is_some()),

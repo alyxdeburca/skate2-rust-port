@@ -47,6 +47,10 @@ pub(crate) enum ScheduledAction {
     RequestMainMenu,
     TextInput(String),
     ActivateChallenge(String),
+    SignUpChallenge(String),
+    CompleteChallenge(String),
+    AbandonChallenge,
+    AddCash(i32),
     ForceObjectives,
     Travel {
         position: [f32; 3],
@@ -117,6 +121,7 @@ pub(crate) struct AgentStateSnapshot {
     pub(crate) sim_tick: u64,
     pub(crate) observed_ticks: u64,
     pub(crate) gameplay: bool,
+    pub(crate) movie_open: bool,
     pub(crate) main_menu_visible: bool,
     pub(crate) name_prompt_open: bool,
     pub(crate) nickname_prompt_open: bool,
@@ -688,12 +693,29 @@ fn parse_interactive_command(text: &str) -> Result<InteractiveCommand, String> {
                 .push((0, ScheduledAction::ActivateChallenge(rest.trim().to_owned())));
             continue;
         }
+        if let Some(rest) = line.strip_prefix("sign_up ") {
+            out.actions
+                .push((0, ScheduledAction::SignUpChallenge(rest.trim().to_owned())));
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("complete_challenge ") {
+            out.actions
+                .push((0, ScheduledAction::CompleteChallenge(rest.trim().to_owned())));
+            continue;
+        }
         let tokens: Vec<&str> = line.split_whitespace().collect();
         match tokens.as_slice() {
             ["quit"] => out.quit = true,
             ["ticks", value] => out.ticks = parse_u64(value, "ticks")?,
             ["fullscreen"] => out.actions.push((0, ScheduledAction::ToggleFullscreen)),
             ["main_menu"] => out.actions.push((0, ScheduledAction::RequestMainMenu)),
+            ["abandon_challenge"] => out.actions.push((0, ScheduledAction::AbandonChallenge)),
+            ["add_cash", value] => {
+                let amount = value
+                    .parse::<i32>()
+                    .map_err(|_| format!("invalid add_cash '{value}'"))?;
+                out.actions.push((0, ScheduledAction::AddCash(amount)));
+            }
             ["force_objectives"] => out.actions.push((0, ScheduledAction::ForceObjectives)),
             ["pad", range, rest @ ..] => out.pad_spans.push(parse_pad_span(range, rest)?),
             ["travel", x, y, z, yaw] => out.actions.push((
@@ -740,7 +762,7 @@ fn format_agent_state_json(seq: u64, frame: &str, s: &AgentStateSnapshot) -> Str
     };
     format!(
         concat!(
-            "{{\"seq\":{},\"frame\":\"{}\",\"sim_tick\":{},\"observed_ticks\":{},\"gameplay\":{},",
+            "{{\"seq\":{},\"frame\":\"{}\",\"sim_tick\":{},\"observed_ticks\":{},\"gameplay\":{},\"movie_open\":{},",
             "\"ui\":{{\"main_menu\":{},\"name_prompt\":{},\"nickname_prompt\":{},\"pause\":{},\"edit_skater\":{},\"replay_editor\":{},",
             "\"career_dialog\":{},\"career_overlay\":{},\"career_press_a\":{},\"career_end_options\":{},\"career_poster\":{}}},",
             "\"career\":{{\"challenge\":{},\"state\":{}}},",
@@ -753,6 +775,7 @@ fn format_agent_state_json(seq: u64, frame: &str, s: &AgentStateSnapshot) -> Str
         s.sim_tick,
         s.observed_ticks,
         s.gameplay,
+        s.movie_open,
         s.main_menu_visible,
         s.name_prompt_open,
         s.nickname_prompt_open,
