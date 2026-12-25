@@ -431,6 +431,7 @@ pub struct GpuRenderer {
     sampler: Arc<wgpu::Sampler>,
     drawable: bool,
     surface_usable: bool,
+    offscreen_target: Option<wgpu::Texture>,
     capture_supported: bool,
     /// The surface's present modes, for the Frame Rate Cap.
     present_modes: Vec<wgpu::PresentMode>,
@@ -638,7 +639,7 @@ impl GpuRenderer {
         } else {
             (
                 wgpu::TextureFormat::Bgra8Unorm,
-                false,
+                true,
                 vec![wgpu::PresentMode::Fifo],
                 wgpu::CompositeAlphaMode::Opaque,
             )
@@ -811,6 +812,7 @@ impl GpuRenderer {
             media_capture: None,
             drawable: size.width != 0 && size.height != 0,
             surface_usable,
+            offscreen_target: None,
             capture_supported,
             present_modes,
             no_vsync,
@@ -840,6 +842,8 @@ impl GpuRenderer {
             self.config.height = height;
             if self.surface_usable {
                 self.surface.configure(&self.device, &self.config);
+            } else {
+                self.offscreen_target = None;
             }
             self.rebuild_scene_targets();
         }
@@ -1191,13 +1195,49 @@ impl GpuRenderer {
         let mode = present_mode(&self.present_modes, self.vsync());
         if mode != self.config.present_mode {
             self.config.present_mode = mode;
-            let mut config=self.config.clone();
-            if let Some(capture)=&self.media_capture {(config.width,config.height)=capture.window_size;}
-            self.surface.configure(&self.device, &config);
+            if self.surface_usable {
+                let mut config=self.config.clone();
+                if let Some(capture)=&self.media_capture {(config.width,config.height)=capture.window_size;}
+                self.surface.configure(&self.device, &config);
+            }
         }
-        let frame = acquire(&self.surface).map_err(|unavailable| self.surface_unavailable(unavailable))?;
+        let frame = if self.surface_usable {
+            Some(acquire(&self.surface).map_err(|unavailable| self.surface_unavailable(unavailable))?)
+        } else {
+            None
+        };
         let record_start = Instant::now();
-        let render_texture=self.media_capture.as_ref().map_or_else(||frame.texture.clone(),|c|c.texture.clone());
+        let render_texture = if let Some(capture) = &self.media_capture {
+            capture.texture.clone()
+        } else if let Some(frame) = &frame {
+            frame.texture.clone()
+        } else {
+            if self.offscreen_target.as_ref().is_some_and(|tex| {
+                tex.width() != self.config.width || tex.height() != self.config.height
+            }) {
+                self.offscreen_target = None;
+            }
+            let device = &self.device;
+            let config = &self.config;
+            self.offscreen_target
+                .get_or_insert_with(|| {
+                    device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("headless offscreen render target"),
+                        size: wgpu::Extent3d {
+                            width: config.width.max(1),
+                            height: config.height.max(1),
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: config.format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                        view_formats: &[],
+                    })
+                })
+                .clone()
+        };
         let view=render_texture.create_view(&Default::default());
         let stereo=scene.stereoscopy && settings.postfx && scene.postfx.is_some() && scene.final_blit.is_some() && map_view.is_some();
         let eyes=if stereo {
@@ -1324,7 +1364,7 @@ impl GpuRenderer {
         if pip_targets.is_some() {
             self.pip_targets = pip_targets;
         }
-        if let Some(capture)=&self.media_capture {
+        if let (Some(capture), Some(frame)) = (&self.media_capture, &frame) {
             self.queue.submit(Some(capture.preview(&self.device,&self.queue,&frame.texture.create_view(&Default::default()))));
         }
         let record_duration=record_start.elapsed();
@@ -1337,8 +1377,10 @@ impl GpuRenderer {
         // schedules a `wl_surface.frame` callback that requires a following surface commit, so
         // calling it before early returns (`scene.unchanged`, zero-size, or failed acquire)
         // permanently stalls `RedrawRequested`.
-        self.window.pre_present_notify();
-        self.queue.present(frame);
+        if let Some(frame) = frame {
+            self.window.pre_present_notify();
+            self.queue.present(frame);
+        }
         self.frame_cap.presented();
         let present = present_start.elapsed();
         self.fps.presented(&self.queue);
