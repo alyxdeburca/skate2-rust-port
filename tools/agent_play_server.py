@@ -50,6 +50,7 @@ class VideoRecorder:
         self.run_id = run_id
         self.fps = fps
         self.lock = threading.Lock()
+        self.ring_lock = threading.Lock()
         self.stop_event = threading.Event()
         self.ffmpeg: subprocess.Popen[bytes] | None = None
         self.jpeg_ffmpeg: subprocess.Popen[bytes] | None = None
@@ -123,7 +124,7 @@ class VideoRecorder:
                 jpg = bytes(buf[: eoi + 2])
                 del buf[: eoi + 2]
                 b64 = base64.b64encode(jpg).decode("ascii")
-                with self.lock:
+                with self.ring_lock:
                     self.preview_frames += 1
                     self.live_ring.append((self.preview_frames, b64))
 
@@ -218,17 +219,19 @@ class VideoRecorder:
                 self.jpeg_ffmpeg = None
 
     def get_frames_since(self, since: int, limit: int = 90) -> dict[str, Any]:
-        with self.lock:
+        with self.ring_lock:
             items = [{"idx": idx, "jpg_b64": b64} for idx, b64 in self.live_ring if idx > since][:limit]
-            return {
-                "ok": True,
-                "frames_encoded": self.frames_encoded,
-                "preview_frames": self.preview_frames,
-                "fps": self.fps,
-                "preview_fps": LIVE_PREVIEW_FPS,
-                "duration_s": round(self.frames_encoded / float(self.fps), 2),
-                "frames": items,
-            }
+            preview_frames = self.preview_frames
+        frames_encoded = self.frames_encoded
+        return {
+            "ok": True,
+            "frames_encoded": frames_encoded,
+            "preview_frames": preview_frames,
+            "fps": self.fps,
+            "preview_fps": LIVE_PREVIEW_FPS,
+            "duration_s": round(frames_encoded / float(self.fps), 2),
+            "frames": items,
+        }
 
     def _backup_live_to_gcs(self) -> None:
         if not self.live_mp4.is_file() or self.live_mp4.stat().st_size == 0:
@@ -257,19 +260,19 @@ class VideoRecorder:
             return self._consume_ready_frames()
 
     def status(self) -> dict[str, Any]:
-        with self.lock:
-            size = self.live_mp4.stat().st_size if self.live_mp4.is_file() else 0
-            return {
-                "enabled": True,
-                "run_id": self.run_id,
-                "fps": self.fps,
-                "record_every_ticks": RECORD_EVERY,
-                "frames_encoded": self.frames_encoded,
-                "duration_s": round(self.frames_encoded / float(self.fps), 2),
-                "live_size_bytes": size,
-                "finalized_gcs_path": self.finalized_gcs_path,
-                "last_error": self.last_error,
-            }
+        size = self.live_mp4.stat().st_size if self.live_mp4.is_file() else 0
+        frames_encoded = self.frames_encoded
+        return {
+            "enabled": True,
+            "run_id": self.run_id,
+            "fps": self.fps,
+            "record_every_ticks": RECORD_EVERY,
+            "frames_encoded": frames_encoded,
+            "duration_s": round(frames_encoded / float(self.fps), 2),
+            "live_size_bytes": size,
+            "finalized_gcs_path": self.finalized_gcs_path,
+            "last_error": self.last_error,
+        }
 
     def flush(self, *, finalize: bool = False) -> dict[str, Any]:
         with self.lock:
