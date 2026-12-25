@@ -430,6 +430,7 @@ pub struct GpuRenderer {
     camera_binding: wgpu::BindGroup,
     sampler: Arc<wgpu::Sampler>,
     drawable: bool,
+    surface_usable: bool,
     capture_supported: bool,
     /// The surface's present modes, for the Frame Rate Cap.
     present_modes: Vec<wgpu::PresentMode>,
@@ -533,7 +534,8 @@ impl GpuRenderer {
         descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
         let instance = wgpu::Instance::new(descriptor.with_env());
         let surface = instance.create_surface(Arc::clone(&window))?;
-        let adapter = instance
+        let headless_background = std::env::var_os("SKATE2_DIAGNOSTIC_BACKGROUND_WINDOW").is_some();
+        let (adapter, surface_usable) = match instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
                 compatible_surface: Some(&surface),
@@ -541,7 +543,22 @@ impl GpuRenderer {
                 apply_limit_buckets: false,
             })
             .await
-            .map_err(|error| format!("no compatible GPU adapter: {error}"))?;
+        {
+            Ok(adapter) => (adapter, true),
+            Err(surface_err) if headless_background => {
+                let adapter = instance
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        compatible_surface: None,
+                        force_fallback_adapter: false,
+                        apply_limit_buckets: false,
+                    })
+                    .await
+                    .map_err(|error| format!("no compatible GPU adapter: {surface_err}; offscreen fallback: {error}"))?;
+                (adapter, false)
+            }
+            Err(error) => return Err(format!("no compatible GPU adapter: {error}").into()),
+        };
         let info = adapter.get_info();
         eprintln!("diagnostic GPU adapter: {info:?}");
         crate::panic_report::set_gpu(format!("{} ({:?}, driver {} {})", info.name, info.backend, info.driver, info.driver_info));
@@ -593,27 +610,44 @@ impl GpuRenderer {
         });
         let device = Arc::new(device);
         let queue = Arc::new(queue);
-        let caps = surface.get_capabilities(&adapter);
-        // The original effects end in `MoveFromLinearSpace` (sqrt) and write
-        // gamma-2 values straight to the target; no hardware sRGB encode.
-        let format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|format| {
-                matches!(
-                    format,
-                    wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
-                )
-            })
-            .ok_or("original gamma-2 output requires a non-sRGB 8-bit surface")?;
-        let capture_supported = caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
-        let present_modes = caps.present_modes.clone();
+        let (format, capture_supported, present_modes, alpha_mode) = if surface_usable {
+            let caps = surface.get_capabilities(&adapter);
+            // The original effects end in `MoveFromLinearSpace` (sqrt) and write
+            // gamma-2 values straight to the target; no hardware sRGB encode.
+            let format = caps
+                .formats
+                .iter()
+                .copied()
+                .find(|format| {
+                    matches!(
+                        format,
+                        wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
+                    )
+                })
+                .ok_or("original gamma-2 output requires a non-sRGB 8-bit surface")?;
+            let capture_supported = caps.usages.contains(wgpu::TextureUsages::COPY_SRC);
+            let alpha_mode = if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+                wgpu::CompositeAlphaMode::Opaque
+            } else {
+                *caps
+                    .alpha_modes
+                    .first()
+                    .ok_or("surface has no alpha modes")?
+            };
+            (format, capture_supported, caps.present_modes, alpha_mode)
+        } else {
+            (
+                wgpu::TextureFormat::Bgra8Unorm,
+                false,
+                vec![wgpu::PresentMode::Fifo],
+                wgpu::CompositeAlphaMode::Opaque,
+            )
+        };
         // `SKATE2_NO_VSYNC` forces VSync off and Unlimited, for measuring renderer headroom.
         // Otherwise VSync until the profile's Display Settings load; `render_frame` follows them.
         let no_vsync = std::env::var_os("SKATE2_NO_VSYNC").is_some();
         let present_mode = present_mode(&present_modes, !no_vsync);
-        eprintln!("diagnostic present mode: {present_mode:?}");
+        eprintln!("diagnostic present mode: {present_mode:?} (surface_usable={surface_usable})");
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | if capture_supported {
@@ -628,18 +662,13 @@ impl GpuRenderer {
             present_mode,
             // defaultenvironment writes alpha 0 (the original reuses the
             // backbuffer alpha); presentation must not composite with it.
-            alpha_mode: if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
-                wgpu::CompositeAlphaMode::Opaque
-            } else {
-                *caps
-                    .alpha_modes
-                    .first()
-                    .ok_or("surface has no alpha modes")?
-            },
+            alpha_mode,
             view_formats: Vec::new(),
             desired_maximum_frame_latency: 2,
         };
-        surface.configure(&device, &config);
+        if surface_usable {
+            surface.configure(&device, &config);
+        }
         // Presentation-only enhancement: MSAA, up to 4x where both the surface and depth formats
         // support it on this device. Display Settings' Anti-Aliasing picks the count from the
         // first frame (`set_sample_count`); SKATE2_NO_MSAA keeps 1x.
@@ -781,6 +810,7 @@ impl GpuRenderer {
             sampler: Arc::new(sampler),
             media_capture: None,
             drawable: size.width != 0 && size.height != 0,
+            surface_usable,
             capture_supported,
             present_modes,
             no_vsync,
@@ -800,13 +830,17 @@ impl GpuRenderer {
         if self.drawable {
             if let Some(capture)=&mut self.media_capture {
                 capture.window_size=(width,height);
-                let mut config=self.config.clone();config.width=width;config.height=height;
-                self.surface.configure(&self.device,&config);
+                if self.surface_usable {
+                    let mut config=self.config.clone();config.width=width;config.height=height;
+                    self.surface.configure(&self.device,&config);
+                }
                 return;
             }
             self.config.width = width;
             self.config.height = height;
-            self.surface.configure(&self.device, &self.config);
+            if self.surface_usable {
+                self.surface.configure(&self.device, &self.config);
+            }
             self.rebuild_scene_targets();
         }
     }
