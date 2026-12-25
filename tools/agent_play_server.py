@@ -33,6 +33,8 @@ LOG_PATH = Path("/tmp/skate2-player.log")
 RECORD_ENABLED = os.environ.get("SKATE2_AGENT_RECORD", "1").strip().lower() not in {"0", "false", "no", "off"}
 RECORD_EVERY = max(1, int(os.environ.get("SKATE2_AGENT_RECORD_EVERY", "6")))
 RECORD_FPS = max(1, int(os.environ.get("SKATE2_AGENT_RECORD_FPS", str(max(1, round(60 / RECORD_EVERY))))))
+LIVE_PREVIEW_EVERY = max(1, int(os.environ.get("SKATE2_LIVE_PREVIEW_EVERY", "1")))
+LIVE_PREVIEW_FPS = max(1, round(RECORD_FPS / LIVE_PREVIEW_EVERY))
 RECORD_RUN_ID = os.environ.get("SKATE2_RECORD_RUN_ID", "playthrough").strip() or "playthrough"
 RECORD_GCS_DIR = Path(os.environ.get("SKATE2_RECORD_GCS_DIR", "/mnt/builds/recordings"))
 LIVE_MP4_PATH = Path(f"/tmp/{RECORD_RUN_ID}_live.mp4")
@@ -50,12 +52,14 @@ class VideoRecorder:
         self.lock = threading.Lock()
         self.stop_event = threading.Event()
         self.ffmpeg: subprocess.Popen[bytes] | None = None
+        self.jpeg_ffmpeg: subprocess.Popen[bytes] | None = None
         self.frames_encoded = 0
+        self.preview_frames = 0
         self.last_backup_frames = 0
         self.finalized_gcs_path: str | None = None
         self.last_error: str | None = None
         self.thread: threading.Thread | None = None
-        self.live_ring: collections.deque[tuple[int, str]] = collections.deque(maxlen=120)
+        self.live_ring: collections.deque[tuple[int, str]] = collections.deque(maxlen=400)
 
     def start(self) -> None:
         self.rec_dir.mkdir(parents=True, exist_ok=True)
@@ -63,8 +67,65 @@ class VideoRecorder:
             self.last_error = "ffmpeg not found"
             return
         self._open_ffmpeg()
+        self._open_jpeg_encoder()
         self.thread = threading.Thread(target=self._run_loop, daemon=True)
         self.thread.start()
+
+    def _open_jpeg_encoder(self) -> None:
+        if self.jpeg_ffmpeg is not None and self.jpeg_ffmpeg.poll() is None:
+            return
+        cmd = [
+            "ffmpeg",
+            "-loglevel",
+            "error",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "bmp",
+            "-i",
+            "-",
+            "-vf",
+            "scale=854:480:force_original_aspect_ratio=decrease,pad=854:480:(ow-iw)/2:(oh-ih)/2",
+            "-q:v",
+            "6",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "mjpeg",
+            "pipe:1",
+        ]
+        self.jpeg_ffmpeg = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        threading.Thread(target=self._jpeg_reader_loop, args=(self.jpeg_ffmpeg,), daemon=True).start()
+
+    def _jpeg_reader_loop(self, proc: subprocess.Popen[bytes]) -> None:
+        assert proc.stdout is not None
+        buf = bytearray()
+        while True:
+            chunk = proc.stdout.read(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            while True:
+                soi = buf.find(b"\xff\xd8")
+                if soi < 0:
+                    buf.clear()
+                    break
+                if soi > 0:
+                    del buf[:soi]
+                eoi = buf.find(b"\xff\xd9", 2)
+                if eoi < 0:
+                    break
+                jpg = bytes(buf[: eoi + 2])
+                del buf[: eoi + 2]
+                b64 = base64.b64encode(jpg).decode("ascii")
+                with self.lock:
+                    self.preview_frames += 1
+                    self.live_ring.append((self.preview_frames, b64))
 
     def _open_ffmpeg(self) -> None:
         if self.ffmpeg is not None and self.ffmpeg.poll() is None:
@@ -95,7 +156,7 @@ class VideoRecorder:
             "-g",
             str(self.fps),
             "-crf",
-            "22",
+            "24",
             "-pix_fmt",
             "yuv420p",
             "-flush_packets",
@@ -137,7 +198,8 @@ class VideoRecorder:
                 self.ffmpeg.stdin.flush()
                 self.frames_encoded += 1
                 consumed += 1
-                self._cache_live_jpeg(bmp_path, self.frames_encoded)
+                if self.frames_encoded % LIVE_PREVIEW_EVERY == 0:
+                    self._feed_live_jpeg(data)
             except BrokenPipeError as exc:
                 self.last_error = f"ffmpeg pipe closed: {exc}"
                 break
@@ -145,40 +207,25 @@ class VideoRecorder:
                 bmp_path.unlink(missing_ok=True)
         return consumed
 
-    def _cache_live_jpeg(self, bmp_path: Path, frame_idx: int) -> None:
-        if not shutil.which("ffmpeg"):
-            return
-        proc = subprocess.run(
-            [
-                "ffmpeg",
-                "-loglevel",
-                "error",
-                "-i",
-                str(bmp_path),
-                "-vf",
-                "scale=854:480:force_original_aspect_ratio=decrease,pad=854:480:(ow-iw)/2:(oh-ih)/2",
-                "-q:v",
-                "5",
-                "-f",
-                "image2pipe",
-                "-vcodec",
-                "mjpeg",
-                "pipe:1",
-            ],
-            capture_output=True,
-            check=False,
-            timeout=10,
-        )
-        if proc.returncode == 0 and proc.stdout:
-            self.live_ring.append((frame_idx, base64.b64encode(proc.stdout).decode("ascii")))
+    def _feed_live_jpeg(self, bmp_bytes: bytes) -> None:
+        if self.jpeg_ffmpeg is None or self.jpeg_ffmpeg.poll() is not None:
+            self._open_jpeg_encoder()
+        if self.jpeg_ffmpeg is not None and self.jpeg_ffmpeg.stdin is not None:
+            try:
+                self.jpeg_ffmpeg.stdin.write(bmp_bytes)
+                self.jpeg_ffmpeg.stdin.flush()
+            except OSError:
+                self.jpeg_ffmpeg = None
 
-    def get_frames_since(self, since: int, limit: int = 30) -> dict[str, Any]:
+    def get_frames_since(self, since: int, limit: int = 90) -> dict[str, Any]:
         with self.lock:
             items = [{"idx": idx, "jpg_b64": b64} for idx, b64 in self.live_ring if idx > since][:limit]
             return {
                 "ok": True,
                 "frames_encoded": self.frames_encoded,
+                "preview_frames": self.preview_frames,
                 "fps": self.fps,
+                "preview_fps": LIVE_PREVIEW_FPS,
                 "duration_s": round(self.frames_encoded / float(self.fps), 2),
                 "frames": items,
             }
@@ -196,13 +243,14 @@ class VideoRecorder:
             self.last_error = f"gcs live backup failed: {exc}"
 
     def _run_loop(self) -> None:
+        backup_interval = max(250, self.fps * 30)
         while not self.stop_event.is_set():
             with self.lock:
                 self._consume_ready_frames()
-                if self.frames_encoded - self.last_backup_frames >= 250:
+                if self.frames_encoded - self.last_backup_frames >= backup_interval:
                     self._backup_live_to_gcs()
                     self.last_backup_frames = self.frames_encoded
-            time.sleep(0.15)
+            time.sleep(0.05)
 
     def drain(self) -> int:
         with self.lock:
@@ -576,7 +624,7 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 qs = parse_qs(parsed.query)
                 since = int(qs.get("since", ["0"])[0])
-                limit = max(1, min(60, int(qs.get("limit", ["30"])[0])))
+                limit = max(1, min(150, int(qs.get("limit", ["90"])[0])))
                 self._send_json(SESSION.recorder.get_frames_since(since, limit=limit))
         else:
             self._send_json({"ok": False, "error": f"unknown path {self.path}"}, code=404)
