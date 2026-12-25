@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Authenticated HTTP control server wrapping `skate2-pc --agent-control`.
 
-Runs inside Google Cloud Run (`skate2-player`) with Xvfb + Vulkan (Lavapipe or GPU)
-and a private GCS-mounted Skate 2 disc image, exposing turn-by-turn state + PNG frames
-to an external AI agent (e.g. DeepSeek via `tools/agent_play.py`).
+Runs inside Google Cloud Run with Xvfb + Vulkan (Lavapipe or GPU) and a private GCS-mounted
+Skate 2 disc image, exposing turn-by-turn state + PNG frames to an external AI agent (e.g.
+DeepSeek via `tools/agent_play.py`), while optionally streaming every Nth simulation frame
+into a continuous H.264 MP4 recording backed up to GCS.
 """
 
 from __future__ import annotations
@@ -24,8 +25,214 @@ from typing import Any
 GAME_BIN = Path(os.environ.get("SKATE2_PC_BIN", "/app/skate2-pc"))
 GAME_ROOT = os.environ.get("SKATE2_GAME_ROOT", "/mnt/builds/private-data/Skate 2 (USA).iso")
 CTL_DIR = Path(os.environ.get("SKATE2_AGENT_CONTROL_DIR", "/tmp/agent-ctl"))
+REC_DIR = Path(os.environ.get("SKATE2_AGENT_RECORD_DIR", "/tmp/agent-rec"))
 SAVE_DIR = Path(os.environ.get("SKATE2_SAVE_ROOT", "/tmp/agent-save"))
 LOG_PATH = Path("/tmp/skate2-player.log")
+RECORD_ENABLED = os.environ.get("SKATE2_AGENT_RECORD", "1").strip().lower() not in {"0", "false", "no", "off"}
+RECORD_EVERY = max(1, int(os.environ.get("SKATE2_AGENT_RECORD_EVERY", "6")))
+RECORD_FPS = max(1, int(os.environ.get("SKATE2_AGENT_RECORD_FPS", str(max(1, round(60 / RECORD_EVERY))))))
+RECORD_RUN_ID = os.environ.get("SKATE2_RECORD_RUN_ID", "playthrough").strip() or "playthrough"
+RECORD_GCS_DIR = Path(os.environ.get("SKATE2_RECORD_GCS_DIR", "/mnt/builds/recordings"))
+LIVE_MP4_PATH = Path(f"/tmp/{RECORD_RUN_ID}_live.mp4")
+
+
+class VideoRecorder:
+    """Continuously ingests atomic `rec_*.bmp` frames into a fragmented H.264 MP4 stream."""
+
+    def __init__(self, rec_dir: Path, live_mp4: Path, gcs_dir: Path, run_id: str, fps: int) -> None:
+        self.rec_dir = rec_dir
+        self.live_mp4 = live_mp4
+        self.gcs_dir = gcs_dir
+        self.run_id = run_id
+        self.fps = fps
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.ffmpeg: subprocess.Popen[bytes] | None = None
+        self.frames_encoded = 0
+        self.last_backup_frames = 0
+        self.finalized_gcs_path: str | None = None
+        self.last_error: str | None = None
+        self.thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self.rec_dir.mkdir(parents=True, exist_ok=True)
+        if not shutil.which("ffmpeg"):
+            self.last_error = "ffmpeg not found"
+            return
+        self._open_ffmpeg()
+        self.thread = threading.Thread(target=self._run_loop, daemon=True)
+        self.thread.start()
+
+    def _open_ffmpeg(self) -> None:
+        if self.ffmpeg is not None and self.ffmpeg.poll() is None:
+            return
+        cmd = [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "warning",
+            "-f",
+            "image2pipe",
+            "-vcodec",
+            "bmp",
+            "-framerate",
+            str(self.fps),
+            "-i",
+            "-",
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "22",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+frag_keyframe+empty_moov+default_base_moof",
+            str(self.live_mp4),
+        ]
+        self.ffmpeg = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+
+    def _consume_ready_frames(self) -> int:
+        if not self.rec_dir.is_dir():
+            return 0
+        # Only pick finalized `rec_NNNNNN.bmp` files (never `*.tmp.bmp`).
+        candidates = sorted(
+            p for p in self.rec_dir.glob("rec_*.bmp") if not p.name.endswith(".tmp.bmp")
+        )
+        if not candidates:
+            return 0
+        consumed = 0
+        for bmp_path in candidates:
+            try:
+                data = bmp_path.read_bytes()
+            except OSError:
+                continue
+            if len(data) < 54 or data[:2] != b"BM":
+                bmp_path.unlink(missing_ok=True)
+                continue
+            if self.ffmpeg is None or self.ffmpeg.poll() is not None:
+                self._open_ffmpeg()
+            assert self.ffmpeg is not None and self.ffmpeg.stdin is not None
+            try:
+                self.ffmpeg.stdin.write(data)
+                self.ffmpeg.stdin.flush()
+                self.frames_encoded += 1
+                consumed += 1
+            except BrokenPipeError as exc:
+                self.last_error = f"ffmpeg pipe closed: {exc}"
+                break
+            finally:
+                bmp_path.unlink(missing_ok=True)
+        return consumed
+
+    def _backup_live_to_gcs(self) -> None:
+        if not self.live_mp4.is_file() or self.live_mp4.stat().st_size == 0:
+            return
+        try:
+            self.gcs_dir.mkdir(parents=True, exist_ok=True)
+            dst = self.gcs_dir / f"{self.run_id}.live.mp4"
+            tmp = self.gcs_dir / f".{self.run_id}.live.mp4.tmp"
+            shutil.copyfile(self.live_mp4, tmp)
+            os.replace(tmp, dst)
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = f"gcs live backup failed: {exc}"
+
+    def _run_loop(self) -> None:
+        while not self.stop_event.is_set():
+            with self.lock:
+                self._consume_ready_frames()
+                if self.frames_encoded - self.last_backup_frames >= 250:
+                    self._backup_live_to_gcs()
+                    self.last_backup_frames = self.frames_encoded
+            time.sleep(0.15)
+
+    def drain(self) -> int:
+        with self.lock:
+            return self._consume_ready_frames()
+
+    def status(self) -> dict[str, Any]:
+        with self.lock:
+            size = self.live_mp4.stat().st_size if self.live_mp4.is_file() else 0
+            return {
+                "enabled": True,
+                "run_id": self.run_id,
+                "fps": self.fps,
+                "record_every_ticks": RECORD_EVERY,
+                "frames_encoded": self.frames_encoded,
+                "duration_s": round(self.frames_encoded / float(self.fps), 2),
+                "live_size_bytes": size,
+                "finalized_gcs_path": self.finalized_gcs_path,
+                "last_error": self.last_error,
+            }
+
+    def flush(self, *, finalize: bool = False) -> dict[str, Any]:
+        with self.lock:
+            self._consume_ready_frames()
+            if finalize and self.ffmpeg is not None and self.ffmpeg.poll() is None:
+                try:
+                    if self.ffmpeg.stdin is not None:
+                        self.ffmpeg.stdin.close()
+                    self.ffmpeg.wait(timeout=30)
+                except Exception as exc:  # noqa: BLE001
+                    self.last_error = f"ffmpeg finalize wait failed: {exc}"
+                self.ffmpeg = None
+
+            if not self.live_mp4.is_file() or self.live_mp4.stat().st_size == 0:
+                return {"ok": False, "error": "no recorded video frames yet", "frames_encoded": self.frames_encoded}
+
+            self.gcs_dir.mkdir(parents=True, exist_ok=True)
+            final_local = Path(f"/tmp/{self.run_id}_faststart.mp4")
+            proc = subprocess.run(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(self.live_mp4),
+                    "-c",
+                    "copy",
+                    "-movflags",
+                    "+faststart",
+                    str(final_local),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            src_to_copy = final_local if proc.returncode == 0 and final_local.is_file() else self.live_mp4
+            dst = self.gcs_dir / f"{self.run_id}.mp4"
+            tmp = self.gcs_dir / f".{self.run_id}.mp4.tmp"
+            shutil.copyfile(src_to_copy, tmp)
+            os.replace(tmp, dst)
+            size = dst.stat().st_size
+            self.finalized_gcs_path = str(dst)
+            return {
+                "ok": True,
+                "finalized": finalize,
+                "frames_encoded": self.frames_encoded,
+                "duration_s": round(self.frames_encoded / float(self.fps), 2),
+                "size_bytes": size,
+                "gcs_path": str(dst),
+                "remux_ok": proc.returncode == 0,
+            }
+
+    def shutdown(self) -> None:
+        self.stop_event.set()
+        if self.thread is not None:
+            self.thread.join(timeout=3)
+        try:
+            self.flush(finalize=True)
+        except Exception:  # noqa: BLE001
+            pass
 
 
 class GameSession:
@@ -36,6 +243,10 @@ class GameSession:
         self.last_seq = 0
         self.boot_thread: threading.Thread | None = None
         self.boot_result: dict[str, Any] | None = None
+        self.recorder: VideoRecorder | None = None
+        if RECORD_ENABLED:
+            self.recorder = VideoRecorder(REC_DIR, LIVE_MP4_PATH, RECORD_GCS_DIR, RECORD_RUN_ID, RECORD_FPS)
+            self.recorder.start()
 
     def start_async(self, *, fresh_save: bool = True, start_gameplay: bool = False) -> None:
         def _boot() -> None:
@@ -63,12 +274,20 @@ class GameSession:
             except Exception:  # noqa: BLE001
                 pass
             self.log_fh = None
+        if self.recorder is not None:
+            self.recorder.drain()
 
     def start(self, *, fresh_save: bool = False, start_gameplay: bool = False) -> dict[str, Any]:
         self.stop()
         if CTL_DIR.exists():
             shutil.rmtree(CTL_DIR, ignore_errors=True)
         CTL_DIR.mkdir(parents=True, exist_ok=True)
+        if RECORD_ENABLED:
+            if self.recorder is not None:
+                self.recorder.drain()
+            if REC_DIR.exists():
+                shutil.rmtree(REC_DIR, ignore_errors=True)
+            REC_DIR.mkdir(parents=True, exist_ok=True)
         if fresh_save and SAVE_DIR.exists():
             shutil.rmtree(SAVE_DIR, ignore_errors=True)
         SAVE_DIR.mkdir(parents=True, exist_ok=True)
@@ -82,6 +301,11 @@ class GameSession:
         env["SKATE2_DIAGNOSTIC_WINDOW_SIZE"] = "854x480"
         env["SKATE2_DIAGNOSTIC_BACKGROUND_WINDOW"] = "1"
         env["SKATE2_NO_MSAA"] = "1"
+        if RECORD_ENABLED:
+            env["SKATE2_AGENT_RECORD_DIR"] = str(REC_DIR)
+            env["SKATE2_AGENT_RECORD_EVERY"] = str(RECORD_EVERY)
+        else:
+            env.pop("SKATE2_AGENT_RECORD_DIR", None)
         if start_gameplay:
             env["SKATE2_AGENT_START_GAMEPLAY"] = "1"
         else:
@@ -144,7 +368,7 @@ class GameSession:
         if raw[:2] == b"BM" and shutil.which("ffmpeg"):
             out_png = frame_path.with_suffix(".real.png")
             proc = subprocess.run(
-                ["ffmpeg", "-y", "-loglevel", "error", "-i", str(frame_path), "-vf", "scale=960:-1", str(out_png)],
+                ["ffmpeg", "-y", "-loglevel", "error", "-i", str(frame_path), "-vf", "scale=854:-1", str(out_png)],
                 capture_output=True,
                 check=False,
             )
@@ -162,10 +386,18 @@ class GameSession:
                 self.last_seq = int(state["seq"])
                 frame_path = CTL_DIR / state["frame"]
                 frame_b64 = self._encode_frame_png(frame_path)
-                # Keep disk tidy: delete old frames beyond last 3.
+                # Keep disk tidy: delete old step frames beyond last 3.
                 for old in sorted(CTL_DIR.glob("frame_*.png"))[:-3]:
                     old.unlink(missing_ok=True)
-                return {"ok": True, "state": state, "frame_b64": frame_b64, "log_tail": self._tail_log(12)}
+                res: dict[str, Any] = {
+                    "ok": True,
+                    "state": state,
+                    "frame_b64": frame_b64,
+                    "log_tail": self._tail_log(40),
+                }
+                if self.recorder is not None:
+                    res["recording"] = self.recorder.status()
+                return res
             if self.proc is not None and self.proc.poll() is not None:
                 return {
                     "ok": False,
@@ -179,15 +411,33 @@ class GameSession:
         with self.lock:
             state = self._read_state()
             if not state:
-                return {"ok": False, "error": "no state yet", "alive": self.proc is not None and self.proc.poll() is None, "log_tail": self._tail_log(30)}
+                return {
+                    "ok": False,
+                    "error": "no state yet",
+                    "alive": self.proc is not None and self.proc.poll() is None,
+                    "log_tail": self._tail_log(40),
+                }
+            self.last_seq = int(state.get("seq", self.last_seq))
             frame_path = CTL_DIR / state["frame"]
             frame_b64 = self._encode_frame_png(frame_path)
-            return {"ok": True, "state": state, "frame_b64": frame_b64, "log_tail": self._tail_log(12)}
+            res: dict[str, Any] = {
+                "ok": True,
+                "state": state,
+                "frame_b64": frame_b64,
+                "log_tail": self._tail_log(40),
+            }
+            if self.recorder is not None:
+                res["recording"] = self.recorder.status()
+            return res
 
-    def step(self, cmd_text: str, timeout_s: float = 180.0) -> dict[str, Any]:
+    def step(self, cmd_text: str, timeout_s: float = 210.0) -> dict[str, Any]:
         with self.lock:
             if self.proc is None or self.proc.poll() is not None:
                 return {"ok": False, "error": "skate2-pc is not running; call /restart", "log_tail": self._tail_log(40)}
+            # Resync last_seq directly from state.json so a stale seq never livelocks.
+            current_state = self._read_state()
+            if current_state is not None:
+                self.last_seq = int(current_state.get("seq", self.last_seq))
             target_seq = self.last_seq + 1
             self._write_cmd(cmd_text)
             return self._wait_for_seq(target_seq, timeout_s=timeout_s)
@@ -212,10 +462,22 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:  # noqa: N802
         assert SESSION is not None
         if self.path == "/health":
-            self._send_json({"ok": True, "alive": SESSION.proc is not None and SESSION.proc.poll() is None, "seq": SESSION.last_seq})
+            payload: dict[str, Any] = {
+                "ok": True,
+                "alive": SESSION.proc is not None and SESSION.proc.poll() is None,
+                "seq": SESSION.last_seq,
+            }
+            if SESSION.recorder is not None:
+                payload["recording"] = SESSION.recorder.status()
+            self._send_json(payload)
         elif self.path == "/state":
             res = SESSION.get_current()
             self._send_json(res, code=200 if res.get("ok") else 503)
+        elif self.path == "/recording/status":
+            if SESSION.recorder is None:
+                self._send_json({"ok": True, "enabled": False})
+            else:
+                self._send_json({"ok": True, **SESSION.recorder.status()})
         else:
             self._send_json({"ok": False, "error": f"unknown path {self.path}"}, code=404)
 
@@ -225,7 +487,7 @@ class Handler(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
         if self.path == "/step":
             cmd_text = str(body.get("cmd", "ticks 30\n"))
-            timeout_s = float(body.get("timeout_s", 180.0))
+            timeout_s = float(body.get("timeout_s", 210.0))
             res = SESSION.step(cmd_text, timeout_s=timeout_s)
             self._send_json(res, code=200 if res.get("ok") else 500)
         elif self.path == "/restart":
@@ -234,6 +496,12 @@ class Handler(BaseHTTPRequestHandler):
                 start_gameplay=bool(body.get("start_gameplay", False)),
             )
             self._send_json(res, code=200 if res.get("ok") else 500)
+        elif self.path == "/recording/flush":
+            if SESSION.recorder is None:
+                self._send_json({"ok": False, "error": "recording disabled"}, code=400)
+            else:
+                res = SESSION.recorder.flush(finalize=bool(body.get("finalize", False)))
+                self._send_json(res, code=200 if res.get("ok") else 500)
         else:
             self._send_json({"ok": False, "error": f"unknown path {self.path}"}, code=404)
 
@@ -248,11 +516,16 @@ def main() -> None:
     def _shutdown(_signum: int, _frame: Any) -> None:
         if SESSION is not None:
             SESSION.stop()
+            if SESSION.recorder is not None:
+                SESSION.recorder.shutdown()
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, _shutdown)
     signal.signal(signal.SIGINT, _shutdown)
-    print(f"skate2 agent_play_server listening on :{port}", flush=True)
+    print(
+        f"skate2 agent_play_server listening on :{port} (record={RECORD_ENABLED}, every={RECORD_EVERY}t, fps={RECORD_FPS}, run_id={RECORD_RUN_ID})",
+        flush=True,
+    )
     server.serve_forever()
 
 

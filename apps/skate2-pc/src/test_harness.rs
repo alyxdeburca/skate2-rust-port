@@ -154,6 +154,13 @@ struct InteractiveControl {
     last_dispatched_tick: Option<u64>,
     pending_capture: Option<PathBuf>,
     pending_state: Option<AgentStateSnapshot>,
+    record_dir: Option<PathBuf>,
+    record_every: u64,
+    record_tick_accum: u64,
+    record_frame_index: u64,
+    pending_record_tmp: Option<PathBuf>,
+    pending_record_final: Option<PathBuf>,
+    last_cmd_error: Option<String>,
     quit_requested: bool,
 }
 
@@ -162,6 +169,18 @@ impl InteractiveControl {
         fs::create_dir_all(&dir)
             .map_err(|error| format!("create agent control dir {}: {error}", dir.display()))?;
         let _ = fs::remove_file(dir.join("cmd.txt"));
+        let record_dir = std::env::var_os("SKATE2_AGENT_RECORD_DIR")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        if let Some(rec_dir) = &record_dir {
+            fs::create_dir_all(rec_dir)
+                .map_err(|error| format!("create agent record dir {}: {error}", rec_dir.display()))?;
+        }
+        let record_every = std::env::var("SKATE2_AGENT_RECORD_EVERY")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(6)
+            .max(1);
         Ok(Self {
             dir,
             start_gameplay,
@@ -173,12 +192,23 @@ impl InteractiveControl {
             last_dispatched_tick: None,
             pending_capture: None,
             pending_state: None,
+            record_dir,
+            record_every,
+            record_tick_accum: 0,
+            record_frame_index: 0,
+            pending_record_tmp: None,
+            pending_record_final: None,
+            last_cmd_error: None,
             quit_requested: false,
         })
     }
 
     fn poll_command(&mut self) -> Result<bool, String> {
-        if self.remaining_ticks > 0 || self.pending_capture.is_some() || self.quit_requested {
+        if self.remaining_ticks > 0
+            || self.pending_capture.is_some()
+            || self.pending_record_tmp.is_some()
+            || self.quit_requested
+        {
             return Ok(false);
         }
         let cmd_path = self.dir.join("cmd.txt");
@@ -188,16 +218,29 @@ impl InteractiveControl {
         let text = fs::read_to_string(&cmd_path)
             .map_err(|error| format!("read agent cmd {}: {error}", cmd_path.display()))?;
         let _ = fs::remove_file(&cmd_path);
-        let parsed = parse_interactive_command(&text)?;
-        if parsed.quit {
-            self.quit_requested = true;
-            return Ok(true);
+        match parse_interactive_command(&text) {
+            Ok(parsed) => {
+                self.last_cmd_error = None;
+                if parsed.quit {
+                    self.quit_requested = true;
+                    return Ok(true);
+                }
+                self.cmd_elapsed_ticks = 0;
+                self.remaining_ticks = parsed.ticks.clamp(1, 3600);
+                self.pad_spans = parsed.pad_spans;
+                self.actions = parsed.actions;
+                self.last_dispatched_tick = None;
+            }
+            Err(error) => {
+                eprintln!("agent cmd parse error (kept alive): {error}");
+                self.last_cmd_error = Some(error);
+                self.cmd_elapsed_ticks = 0;
+                self.remaining_ticks = 1;
+                self.pad_spans.clear();
+                self.actions.clear();
+                self.last_dispatched_tick = None;
+            }
         }
-        self.cmd_elapsed_ticks = 0;
-        self.remaining_ticks = parsed.ticks.clamp(1, 3600);
-        self.pad_spans = parsed.pad_spans;
-        self.actions = parsed.actions;
-        self.last_dispatched_tick = None;
         Ok(true)
     }
 
@@ -220,7 +263,58 @@ impl InteractiveControl {
     fn advance_tick(&mut self) -> bool {
         self.cmd_elapsed_ticks += 1;
         self.remaining_ticks = self.remaining_ticks.saturating_sub(1);
+        if self.record_dir.is_some() {
+            self.record_tick_accum += 1;
+        }
         self.remaining_ticks == 0
+    }
+
+    fn record_frame_due(&self) -> bool {
+        self.record_dir.is_some() && self.record_tick_accum >= self.record_every
+    }
+
+    fn queue_record_capture(&mut self) {
+        let Some(rec_dir) = &self.record_dir else {
+            return;
+        };
+        self.record_tick_accum = 0;
+        self.record_frame_index += 1;
+        let final_path = rec_dir.join(format!("rec_{:06}.bmp", self.record_frame_index));
+        let tmp_path = rec_dir.join(format!("rec_{:06}.tmp.bmp", self.record_frame_index));
+        self.pending_record_tmp = Some(tmp_path);
+        self.pending_record_final = Some(final_path);
+    }
+
+    fn finalize_record_capture(&mut self) {
+        let Some(final_path) = self.pending_record_final.take() else {
+            return;
+        };
+        let Some(rec_dir) = &self.record_dir else {
+            return;
+        };
+        let tmp_path = rec_dir.join(format!("rec_{:06}.tmp.bmp", self.record_frame_index));
+        if tmp_path.is_file()
+            && let Err(error) = fs::rename(&tmp_path, &final_path)
+        {
+            eprintln!("agent record rename failed: {error}");
+        }
+    }
+
+    fn mirror_step_capture_to_record(&mut self, step_frame_path: &Path) {
+        if !self.record_frame_due() || !step_frame_path.is_file() {
+            return;
+        }
+        let Some(rec_dir) = &self.record_dir else {
+            return;
+        };
+        self.record_tick_accum = 0;
+        self.record_frame_index += 1;
+        let tmp_path = rec_dir.join(format!("rec_{:06}.tmp.bmp", self.record_frame_index));
+        let final_path = rec_dir.join(format!("rec_{:06}.bmp", self.record_frame_index));
+        if let Err(error) = fs::copy(step_frame_path, &tmp_path).and_then(|_| fs::rename(&tmp_path, &final_path)) {
+            eprintln!("agent record mirror failed: {error}");
+            let _ = fs::remove_file(&tmp_path);
+        }
     }
 
     fn queue_step_capture(&mut self, snapshot: AgentStateSnapshot) {
@@ -235,7 +329,15 @@ impl InteractiveControl {
             return Ok(());
         };
         let frame_name = format!("frame_{:06}.png", self.seq);
-        let state_json = format_agent_state_json(self.seq, &frame_name, &snapshot);
+        let frame_path = self.dir.join(&frame_name);
+        self.mirror_step_capture_to_record(&frame_path);
+        let state_json = format_agent_state_json(
+            self.seq,
+            &frame_name,
+            &snapshot,
+            self.last_cmd_error.as_deref(),
+            self.record_frame_index,
+        );
         let tmp_path = self.dir.join("state.json.tmp");
         let final_path = self.dir.join("state.json");
         fs::write(&tmp_path, state_json)
@@ -351,9 +453,33 @@ impl TestHarness {
 
     /// True while an interactive agent is waiting for the next command or capture flush.
     pub(crate) fn interactive_waiting(&self) -> bool {
+        self.interactive.as_ref().is_some_and(|control| {
+            control.remaining_ticks == 0
+                || control.pending_capture.is_some()
+                || control.pending_record_tmp.is_some()
+        })
+    }
+
+    /// Configured recording cadence in ticks when `SKATE2_AGENT_RECORD_DIR` is enabled.
+    pub(crate) fn interactive_record_every(&self) -> Option<u64> {
         self.interactive
             .as_ref()
-            .is_some_and(|control| control.remaining_ticks == 0 || control.pending_capture.is_some())
+            .filter(|control| control.record_dir.is_some())
+            .map(|control| control.record_every)
+    }
+
+    /// True when the continuous recorder is due to write a video frame on this redraw.
+    pub(crate) fn record_frame_due(&self) -> bool {
+        self.interactive
+            .as_ref()
+            .is_some_and(InteractiveControl::record_frame_due)
+    }
+
+    /// Queues an intermediate continuous-recording frame capture.
+    pub(crate) fn queue_record_capture(&mut self) {
+        if let Some(control) = self.interactive.as_mut() {
+            control.queue_record_capture();
+        }
     }
 
     /// Advances interactive tick budget by one tick; returns true when the step finished and
@@ -384,6 +510,20 @@ impl TestHarness {
             && let Err(error) = control.write_published_state()
         {
             eprintln!("agent control state write failed: {error}");
+        }
+    }
+
+    /// Takes the pending intermediate recording frame path for `render_window.rs`.
+    pub(crate) fn take_record_capture_path(&mut self) -> Option<PathBuf> {
+        self.interactive
+            .as_mut()
+            .and_then(|control| control.pending_record_tmp.take())
+    }
+
+    /// Atomically publishes the completed recording frame BMP for the video encoder.
+    pub(crate) fn on_record_capture_written(&mut self) {
+        if let Some(control) = self.interactive.as_mut() {
+            control.finalize_record_capture();
         }
     }
 
@@ -742,11 +882,19 @@ fn parse_interactive_command(text: &str) -> Result<InteractiveCommand, String> {
     Ok(out)
 }
 
-fn format_agent_state_json(seq: u64, frame: &str, s: &AgentStateSnapshot) -> String {
+fn format_agent_state_json(
+    seq: u64,
+    frame: &str,
+    s: &AgentStateSnapshot,
+    last_error: Option<&str>,
+    recorded_frames: u64,
+) -> String {
     let opt_str = |v: &Option<String>| {
         v.as_deref()
             .map_or_else(|| "null".to_owned(), |t| format!("\"{}\"", escape_json(t)))
     };
+    let last_error_json = last_error
+        .map_or_else(|| "null".to_owned(), |t| format!("\"{}\"", escape_json(t)));
     let opt_f32 = |v: Option<f32>| v.map_or_else(|| "null".to_owned(), json_f32);
     let (action, motion, physical) = match s.state_ids {
         Some((a, m, p)) => (a.to_string(), m.to_string(), p.to_string()),
@@ -762,7 +910,7 @@ fn format_agent_state_json(seq: u64, frame: &str, s: &AgentStateSnapshot) -> Str
     };
     format!(
         concat!(
-            "{{\"seq\":{},\"frame\":\"{}\",\"sim_tick\":{},\"observed_ticks\":{},\"gameplay\":{},\"movie_open\":{},",
+            "{{\"seq\":{},\"frame\":\"{}\",\"recorded_frames\":{},\"last_error\":{},\"sim_tick\":{},\"observed_ticks\":{},\"gameplay\":{},\"movie_open\":{},",
             "\"ui\":{{\"main_menu\":{},\"name_prompt\":{},\"nickname_prompt\":{},\"pause\":{},\"edit_skater\":{},\"replay_editor\":{},",
             "\"career_dialog\":{},\"career_overlay\":{},\"career_press_a\":{},\"career_end_options\":{},\"career_poster\":{}}},",
             "\"career\":{{\"challenge\":{},\"state\":{}}},",
@@ -772,6 +920,8 @@ fn format_agent_state_json(seq: u64, frame: &str, s: &AgentStateSnapshot) -> Str
         ),
         seq,
         escape_json(frame),
+        recorded_frames,
+        last_error_json,
         s.sim_tick,
         s.observed_ticks,
         s.gameplay,
@@ -1288,9 +1438,13 @@ mod tests {
                 state_ids: Some((48, 2, 100)),
                 ..Default::default()
             },
+            None,
+            42,
         );
         assert!(json.contains(r#""seq":3"#));
         assert!(json.contains(r#""frame":"frame_000003.png""#));
+        assert!(json.contains(r#""recorded_frames":42"#));
+        assert!(json.contains(r#""last_error":null"#));
         assert!(json.contains(r#""challenge":"m_1a_01_goto_slappys""#));
     }
 }

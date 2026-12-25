@@ -14,6 +14,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -68,26 +69,39 @@ def get_identity_token() -> str:
 
 def api_request(base_url: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
     url = base_url.rstrip("/") + path
-    token = get_identity_token()
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(
-        url,
-        data=data,
-        method="POST" if payload is not None else "GET",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Content-Type": "application/json",
-        },
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=260) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
+    backoffs = [2, 4, 8, 15, 25, 35]
+    last_err: dict[str, Any] = {"ok": False, "error": "request failed"}
+    for attempt in range(len(backoffs) + 1):
+        token = get_identity_token()
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method="POST" if payload is not None else "GET",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+        )
         try:
-            return json.loads(body)
-        except Exception:  # noqa: BLE001
-            return {"ok": False, "error": f"HTTP {exc.code}: {body}"}
+            with urllib.request.urlopen(req, timeout=260) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            if exc.code in {429, 502, 503, 504} and attempt < len(backoffs):
+                time.sleep(backoffs[attempt])
+                continue
+            try:
+                return json.loads(body)
+            except Exception:  # noqa: BLE001
+                return {"ok": False, "error": f"HTTP {exc.code}: {body}"}
+        except urllib.error.URLError as exc:
+            last_err = {"ok": False, "error": f"URLError: {exc}"}
+            if attempt < len(backoffs):
+                time.sleep(backoffs[attempt])
+                continue
+            return last_err
+    return last_err
 
 
 def handle_response(res: dict[str, Any], out_img: str | None) -> int:
@@ -172,6 +186,10 @@ def main(argv: list[str]) -> int:
     p_restart.add_argument("--fresh-save", action="store_true")
     p_restart.add_argument("--gameplay", action="store_true")
 
+    sub.add_parser("recording-status", help="Inspect continuous MP4 recording progress")
+    p_rec_flush = sub.add_parser("recording-flush", help="Flush/export continuous MP4 recording to GCS")
+    p_rec_flush.add_argument("--finalize", action="store_true", help="Close live encoder and write final faststart MP4")
+
     args = parser.parse_args(argv)
     if not args.url:
         print("Error: set SKATE2_PLAYER_URL or pass --url", file=sys.stderr)
@@ -179,6 +197,10 @@ def main(argv: list[str]) -> int:
 
     if args.action == "state":
         return handle_response(api_request(args.url, "/state"), args.out_img)
+    if args.action == "recording-status":
+        return handle_response(api_request(args.url, "/recording/status"), None)
+    if args.action == "recording-flush":
+        return handle_response(api_request(args.url, "/recording/flush", {"finalize": args.finalize}), None)
     if args.action == "restart":
         return handle_response(
             api_request(args.url, "/restart", {"fresh_save": args.fresh_save, "start_gameplay": args.gameplay}),

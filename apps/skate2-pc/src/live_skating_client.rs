@@ -1463,9 +1463,12 @@ impl LiveSkatingClient {
             }
             // Frontend fades, FMVs, and screen transitions rely on `acknowledge_frontend_frame_presented`
             // advancing between ticks; step 1 tick per redraw when not in active gameplay (or while
-            // fading), and fast-forward up to 30 ticks per redraw during normal gameplay.
+            // fading), and fast-forward up to 30 ticks (or the continuous recording cadence) per redraw
+            // during normal gameplay.
             let max_batch = if self.gameplay && scene.frontend_fade_alpha == 0.0 && !self.session.movie_state_open() {
-                30
+                self.test_harness
+                    .interactive_record_every()
+                    .map_or(30, |every| every.min(30))
             } else {
                 1
             };
@@ -1480,6 +1483,9 @@ impl LiveSkatingClient {
                     step_done = true;
                     break;
                 }
+                if self.test_harness.record_frame_due() {
+                    break;
+                }
             }
             self.finish_redraw(view, renderer, scene, now, 0)?;
             // In interactive headless stepping, always acknowledge frontend fade presentation so
@@ -1488,6 +1494,9 @@ impl LiveSkatingClient {
             if step_done {
                 let snapshot = self.build_agent_state_snapshot();
                 self.test_harness.queue_interactive_capture(snapshot);
+                scene.unchanged = false;
+            } else if self.test_harness.record_frame_due() {
+                self.test_harness.queue_record_capture();
                 scene.unchanged = false;
             }
             return Ok(());
@@ -5120,6 +5129,20 @@ impl RenderWindowClient for LiveSkatingWindow {
     fn on_agent_capture_written(&mut self) {
         if let Ok(mut slot) = self.shared.slot.lock() {
             slot.client.test_harness.on_agent_capture_written();
+        }
+    }
+
+    fn take_record_capture_path(&mut self) -> Option<std::path::PathBuf> {
+        self.shared
+            .slot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.client.test_harness.take_record_capture_path())
+    }
+
+    fn on_record_capture_written(&mut self) {
+        if let Ok(mut slot) = self.shared.slot.lock() {
+            slot.client.test_harness.on_record_capture_written();
         }
     }
 

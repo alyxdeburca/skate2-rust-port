@@ -134,6 +134,10 @@ pub trait RenderWindowClient {
     fn take_agent_capture_path(&mut self) -> Option<std::path::PathBuf> { None }
     /// Interactive agent mode: called immediately after the agent capture PNG has been written.
     fn on_agent_capture_written(&mut self) {}
+    /// Interactive agent mode: returns the temporary BMP path for an intermediate video frame.
+    fn take_record_capture_path(&mut self) -> Option<std::path::PathBuf> { None }
+    /// Interactive agent mode: called immediately after an intermediate video frame is written.
+    fn on_record_capture_written(&mut self) {}
 }
 
 #[derive(Default)]
@@ -494,8 +498,22 @@ pub fn run_with_options(
                         if !capture_now
                             && let Some(agent_path) = client.take_agent_capture_path()
                         {
-                            renderer.render_capture(&scene, &agent_path)?;
+                            if let Err(error) = renderer.render_capture(&scene, &agent_path) {
+                                eprintln!("agent capture skipped ({}): {error}", agent_path.display());
+                            }
                             client.on_agent_capture_written();
+                            client.frame_presented(&scene);
+                            presented += 1;
+                            window.request_redraw();
+                            return Ok(());
+                        }
+                        if !capture_now
+                            && let Some(record_path) = client.take_record_capture_path()
+                        {
+                            if let Err(error) = renderer.render_capture(&scene, &record_path) {
+                                eprintln!("record capture skipped ({}): {error}", record_path.display());
+                            }
+                            client.on_record_capture_written();
                             client.frame_presented(&scene);
                             presented += 1;
                             window.request_redraw();
@@ -625,13 +643,14 @@ pub fn run_with_options(
                 }
                 if let Some(agent_path) = client.take_agent_capture_path() {
                     if let Err(error) = renderer.render_capture(&scene, &agent_path) {
-                        if let Ok(mut failure) = event_failure.lock() {
-                            *failure = Some(error.to_string());
-                        }
-                        target.exit();
-                        return;
+                        eprintln!("agent capture skipped ({}): {error}", agent_path.display());
                     }
                     client.on_agent_capture_written();
+                } else if let Some(record_path) = client.take_record_capture_path() {
+                    if let Err(error) = renderer.render_capture(&scene, &record_path) {
+                        eprintln!("record capture skipped ({}): {error}", record_path.display());
+                    }
+                    client.on_record_capture_written();
                 }
                 renderer.submit_uploads();
                 client.frame_presented(&scene);
