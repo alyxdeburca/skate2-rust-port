@@ -10,6 +10,7 @@ into a continuous H.264 MP4 recording backed up to GCS.
 from __future__ import annotations
 
 import base64
+import collections
 import json
 import os
 import shutil
@@ -20,6 +21,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 
 GAME_BIN = Path(os.environ.get("SKATE2_PC_BIN", "/app/skate2-pc"))
@@ -53,6 +55,7 @@ class VideoRecorder:
         self.finalized_gcs_path: str | None = None
         self.last_error: str | None = None
         self.thread: threading.Thread | None = None
+        self.live_ring: collections.deque[tuple[int, str]] = collections.deque(maxlen=120)
 
     def start(self) -> None:
         self.rec_dir.mkdir(parents=True, exist_ok=True)
@@ -134,12 +137,51 @@ class VideoRecorder:
                 self.ffmpeg.stdin.flush()
                 self.frames_encoded += 1
                 consumed += 1
+                self._cache_live_jpeg(bmp_path, self.frames_encoded)
             except BrokenPipeError as exc:
                 self.last_error = f"ffmpeg pipe closed: {exc}"
                 break
             finally:
                 bmp_path.unlink(missing_ok=True)
         return consumed
+
+    def _cache_live_jpeg(self, bmp_path: Path, frame_idx: int) -> None:
+        if not shutil.which("ffmpeg"):
+            return
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-loglevel",
+                "error",
+                "-i",
+                str(bmp_path),
+                "-vf",
+                "scale=854:480:force_original_aspect_ratio=decrease,pad=854:480:(ow-iw)/2:(oh-ih)/2",
+                "-q:v",
+                "5",
+                "-f",
+                "image2pipe",
+                "-vcodec",
+                "mjpeg",
+                "pipe:1",
+            ],
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            self.live_ring.append((frame_idx, base64.b64encode(proc.stdout).decode("ascii")))
+
+    def get_frames_since(self, since: int, limit: int = 30) -> dict[str, Any]:
+        with self.lock:
+            items = [{"idx": idx, "jpg_b64": b64} for idx, b64 in self.live_ring if idx > since][:limit]
+            return {
+                "ok": True,
+                "frames_encoded": self.frames_encoded,
+                "fps": self.fps,
+                "duration_s": round(self.frames_encoded / float(self.fps), 2),
+                "frames": items,
+            }
 
     def _backup_live_to_gcs(self) -> None:
         if not self.live_mp4.is_file() or self.live_mp4.stat().st_size == 0:
@@ -306,7 +348,7 @@ class GameSession:
         env["SKATE2_SAVE_ROOT"] = str(SAVE_DIR)
         env["SKATE2_AGENT_CONTROL"] = str(CTL_DIR)
         env["SKATE2_TEST_INVARIANTS"] = "1"
-        env["SKATE2_DIAGNOSTIC_WINDOW_SIZE"] = "854x480"
+        env["SKATE2_DIAGNOSTIC_WINDOW_SIZE"] = os.environ.get("SKATE2_DIAGNOSTIC_WINDOW_SIZE", "854x480")
         env["SKATE2_DIAGNOSTIC_BACKGROUND_WINDOW"] = "1"
         env["SKATE2_NO_MSAA"] = "1"
         if RECORD_ENABLED:
@@ -318,9 +360,48 @@ class GameSession:
             env["SKATE2_AGENT_START_GAMEPLAY"] = "1"
         else:
             env.pop("SKATE2_AGENT_START_GAMEPLAY", None)
-        if not env.get("VK_ICD_FILENAMES") and Path("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json").is_file():
-            env["VK_ICD_FILENAMES"] = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
-            env["VK_DRIVER_FILES"] = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+        # Prefer hardware NVIDIA Vulkan ICD when a GPU is attached; fall back to Mesa Lavapipe on CPU-only.
+        if not env.get("VK_ICD_FILENAMES"):
+            nvidia_icds = [
+                "/etc/vulkan/icd.d/nvidia_icd.json",
+                "/usr/share/vulkan/icd.d/nvidia_icd.json",
+                "/usr/local/nvidia/vulkan/icd.d/nvidia_icd.json",
+            ]
+            chosen_icd = next((p for p in nvidia_icds if Path(p).is_file()), None)
+            nvidia_lib_dir = Path("/usr/local/nvidia/lib64")
+            if nvidia_lib_dir.is_dir():
+                prev_ld = env.get("LD_LIBRARY_PATH", "")
+                env["LD_LIBRARY_PATH"] = f"{nvidia_lib_dir}:{prev_ld}" if prev_ld else str(nvidia_lib_dir)
+            if chosen_icd is None and nvidia_lib_dir.is_dir():
+                for candidate in ("libGLX_nvidia.so.0", "libEGL_nvidia.so.0"):
+                    lib_path = nvidia_lib_dir / candidate
+                    if lib_path.is_file():
+                        gen_icd = Path("/tmp/nvidia_icd.json")
+                        gen_icd.write_text(
+                            json.dumps(
+                                {
+                                    "file_format_version": "1.0.0",
+                                    "ICD": {
+                                        "library_path": str(lib_path),
+                                        "api_version": "1.3.277",
+                                    },
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+                        chosen_icd = str(gen_icd)
+                        print(f"Generated NVIDIA Vulkan ICD at {gen_icd} -> {lib_path}", flush=True)
+                        break
+                if chosen_icd is None:
+                    libs = sorted(p.name for p in nvidia_lib_dir.iterdir())[:30]
+                    print(f"NVIDIA lib64 present but no GLX/EGL Vulkan ICD found; libs={libs}", flush=True)
+            if chosen_icd:
+                env["VK_ICD_FILENAMES"] = chosen_icd
+                env["VK_DRIVER_FILES"] = chosen_icd
+                env["__GLX_VENDOR_LIBRARY_NAME"] = "nvidia"
+            elif Path("/usr/share/vulkan/icd.d/lvp_icd.x86_64.json").is_file():
+                env["VK_ICD_FILENAMES"] = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
+                env["VK_DRIVER_FILES"] = "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json"
         env.pop("WAYLAND_DISPLAY", None)
 
         cmd = [
@@ -469,23 +550,34 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         assert SESSION is not None
-        if self.path == "/health":
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path == "/health":
             payload: dict[str, Any] = {
                 "ok": True,
                 "alive": SESSION.proc is not None and SESSION.proc.poll() is None,
                 "seq": SESSION.last_seq,
+                "gpu": Path("/dev/nvidia0").exists(),
             }
             if SESSION.recorder is not None:
                 payload["recording"] = SESSION.recorder.status()
             self._send_json(payload)
-        elif self.path == "/state":
+        elif path == "/state":
             res = SESSION.get_current()
             self._send_json(res, code=200 if res.get("ok") else 503)
-        elif self.path == "/recording/status":
+        elif path == "/recording/status":
             if SESSION.recorder is None:
                 self._send_json({"ok": True, "enabled": False})
             else:
                 self._send_json({"ok": True, **SESSION.recorder.status()})
+        elif path == "/recording/frames":
+            if SESSION.recorder is None:
+                self._send_json({"ok": False, "error": "recording disabled"}, code=400)
+            else:
+                qs = parse_qs(parsed.query)
+                since = int(qs.get("since", ["0"])[0])
+                limit = max(1, min(60, int(qs.get("limit", ["30"])[0])))
+                self._send_json(SESSION.recorder.get_frames_since(since, limit=limit))
         else:
             self._send_json({"ok": False, "error": f"unknown path {self.path}"}, code=404)
 

@@ -56,7 +56,19 @@ def parse_buttons(spec: str | None) -> int:
     return mask
 
 
-def get_identity_token() -> str:
+TOKEN_CACHE = Path("/tmp/.skate2_gcloud_id_token")
+
+
+def get_identity_token(*, force_refresh: bool = False) -> str:
+    if not force_refresh and TOKEN_CACHE.is_file():
+        try:
+            age = time.time() - TOKEN_CACHE.stat().st_mtime
+            if age < 2700:  # 45 min (tokens last 60 min)
+                cached = TOKEN_CACHE.read_text(encoding="utf-8").strip()
+                if cached:
+                    return cached
+        except OSError:
+            pass
     gcloud = shutil.which("gcloud") or "/home/alyx/.local/google-cloud-sdk/bin/gcloud"
     proc = subprocess.run(
         [gcloud, "auth", "print-identity-token"],
@@ -64,7 +76,13 @@ def get_identity_token() -> str:
         text=True,
         check=True,
     )
-    return proc.stdout.strip()
+    tok = proc.stdout.strip()
+    try:
+        TOKEN_CACHE.write_text(tok, encoding="utf-8")
+        TOKEN_CACHE.chmod(0o600)
+    except OSError:
+        pass
+    return tok
 
 
 def api_request(base_url: str, path: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -72,8 +90,10 @@ def api_request(base_url: str, path: str, payload: dict[str, Any] | None = None)
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
     backoffs = [2, 4, 8, 15, 25, 35]
     last_err: dict[str, Any] = {"ok": False, "error": "request failed"}
+    force_refresh = False
     for attempt in range(len(backoffs) + 1):
-        token = get_identity_token()
+        token = get_identity_token(force_refresh=force_refresh)
+        force_refresh = False
         req = urllib.request.Request(
             url,
             data=data,
@@ -88,6 +108,9 @@ def api_request(base_url: str, path: str, payload: dict[str, Any] | None = None)
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")
+            if exc.code == 401 and attempt < len(backoffs):
+                force_refresh = True
+                continue
             if exc.code in {429, 502, 503, 504} and attempt < len(backoffs):
                 time.sleep(backoffs[attempt])
                 continue
